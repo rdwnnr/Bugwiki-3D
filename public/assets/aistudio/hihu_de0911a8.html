@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>Animasi 2D Rumah Panggung Bugis - Efek TV Tabung</title>
+  <style>
+    body {
+      margin: 0;
+      background: #040406;
+      overflow: hidden;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+
+<canvas id="glcanvas"></canvas>
+
+<script>
+  const W = 320, H = 240;
+  const gameCanvas = document.createElement('canvas');
+  gameCanvas.width = W;
+  gameCanvas.height = H;
+  const ctx = gameCanvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  function px(x, y, w, h, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+  }
+
+  const fireflies = Array.from({ length: 14 }, (_, i) => ({
+    x: (i * 37) % W,
+    y: 90 + (i * 23) % 110,
+    speed: 0.2 + (i % 4) * 0.1,
+    phase: i * 1.3
+  }));
+
+  function drawScene(t) {
+    // Langit senja / malam
+    px(0, 0, W, 60, '#121024');
+    px(0, 60, W, 55, '#251d3a');
+    px(0, 115, W, 50, '#4a2b4d');
+    px(0, 165, W, 35, '#8c4351');
+
+    // Bulan sabit & Bintang berkelip
+    px(45, 32, 16, 16, '#fff3b0');
+    px(50, 29, 14, 14, '#121024');
+    for (let i = 0; i < 18; i++) {
+      if (Math.sin(t * 3 + i) > -0.3) {
+        px((i * 53) % W, 12 + (i * 19) % 75, 1, 1, '#fff8d6');
+      }
+    }
+
+    // Siluet Pegunungan & Pepohonan Jauh
+    for (let x = 0; x < W; x += 2) {
+      const hill = Math.sin(x * 0.025) * 14 + Math.cos(x * 0.06) * 6;
+      px(x, 168 - hill, 2, 40, '#1c1528');
+    }
+
+    // Rumah Panggung Bugis (Bola Ugi)
+    const hx = 125;
+    const hy = 98;
+
+    // Tangga kayu (Addeneng) di sisi kiri
+    px(hx - 18, hy + 52, 4, 4, '#4d2c19');
+    px(hx - 14, hy + 42, 4, 14, '#5e3620');
+    px(hx - 10, hy + 32, 4, 24, '#4d2c19');
+    px(hx - 6,  hy + 22, 4, 34, '#5e3620');
+    px(hx - 2,  hy + 12, 4, 44, '#4d2c19');
+    for (let s = 0; s < 5; s++) {
+      px(hx - 18 + s * 4, hy + 42 - s * 10, 5, 2, '#8c5332');
+    }
+
+    // Tiang-tiang panggung (Alliri) di kolong rumah
+    const pillars = [hx + 6, hx + 44, hx + 86, hx + 128, hx + 162];
+    pillars.forEach(pxPos => {
+      px(pxPos, hy + 6, 6, 52, '#2d1910');
+      px(pxPos + 1, hy + 6, 2, 52, '#47281a');
+    });
+    px(hx + 2, hy + 32, 168, 4, '#24130c');
+
+    // Lantai panggung & Teras (Tamping)
+    px(hx - 2, hy + 2, 176, 6, '#6e4026');
+    px(hx - 2, hy + 2, 176, 2, '#9c5d38');
+
+    // Dinding Papan Rumah (Watangpola)
+    px(hx + 4, hy - 44, 164, 46, '#59331d');
+    for (let wx = hx + 8; wx < hx + 164; wx += 8) {
+      px(wx, hy - 44, 1, 46, '#3d2212');
+    }
+
+    // Jendela kayu berjeruji + Cahaya lampu hangat dari dalam
+    const windows = [hx + 24, hx + 72, hx + 122];
+    windows.forEach(winX => {
+      px(winX - 2, hy - 32, 24, 24, '#2e190e');
+      px(winX, hy - 30, 20, 20, '#ffae34');
+      px(winX + 2, hy - 28, 16, 16, '#ffd97d');
+      px(winX + 6, hy - 30, 2, 20, '#3d2212');
+      px(winX + 12, hy - 30, 2, 20, '#3d2212');
+    });
+
+    // Atap Pelana & Timpa Laja
+    px(hx + 45, hy - 84, 128, 40, '#2b262d');
+    for (let ry = 0; ry < 40; ry += 4) {
+      px(hx + 45 + ry * 0.3, hy - 84 + ry, 128 - ry * 0.3, 1, '#1d191f');
+    }
+
+    for (let i = 0; i < 42; i++) {
+      const span = i * 1.15;
+      px(hx + 26 - span, hy - 86 + i, span * 2, 1, '#734226');
+    }
+    px(hx + 16, hy - 74, 20, 2, '#d99b52');
+    px(hx + 8,  hy - 62, 36, 2, '#d99b52');
+    px(hx,      hy - 50, 52, 2, '#d99b52');
+    px(hx + 23, hy - 94, 2, 10, '#d99b52');
+    px(hx + 27, hy - 94, 2, 10, '#d99b52');
+
+    // Lentera gantung di teras yang bergoyang pelan
+    const lanternSwing = Math.sin(t * 2.2) * 1.5;
+    px(hx + 10, hy - 44, 1, 8, '#1a110b');
+    px(hx + 8 + lanternSwing, hy - 36, 5, 7, '#ffcf56');
+    px(hx + 9 + lanternSwing, hy - 35, 3, 5, '#ffffff');
+
+    // Tanah & Rumput Halaman
+    px(0, 156, W, 84, '#162118');
+    px(0, 156, W, 4, '#243825');
+    px(65, 178, 18, 5, '#3b4248');
+    px(92, 170, 14, 4, '#3b4248');
+
+    // Karakter 2D Idle
+    const cx = 74;
+    const cy = 178;
+    const breathe = Math.sin(t * 3.5) > 0.2 ? 1 : 0;
+    const blink = Math.sin(t * 1.7) > 0.96;
+
+    px(cx - 8, cy - 1, 18, 3, '#0c140e');
+
+    // Kaki & Sandal
+    px(cx - 4, cy - 10, 4, 9, '#d49a6a');
+    px(cx + 2, cy - 10, 4, 9, '#d49a6a');
+    px(cx - 5, cy - 2,  5, 2, '#3d2212');
+    px(cx + 2, cy - 2,  5, 2, '#3d2212');
+
+    // Sarung Sutera Bugis (Lipaq Sabbe)
+    px(cx - 6, cy - 25 + breathe, 14, 16, '#8f1d2c');
+    px(cx - 6, cy - 21 + breathe, 14, 2,  '#d9822b');
+    px(cx - 6, cy - 15 + breathe, 14, 2,  '#d9822b');
+    px(cx - 1, cy - 25 + breathe, 2,  16, '#59111b');
+
+    // Baju Adat / Jas Tutup
+    px(cx - 7, cy - 39 + breathe, 16, 15, '#1d5c63');
+    px(cx,     cy - 39 + breathe, 2,  15, '#e0a943');
+
+    // Lengan
+    px(cx - 10, cy - 37 + breathe, 3, 12, '#1d5c63');
+    px(cx - 10, cy - 25 + breathe, 3, 3,  '#e0a879');
+    px(cx + 9,  cy - 37 + breathe, 3, 12, '#1d5c63');
+    px(cx + 9,  cy - 25 + breathe, 3, 3,  '#e0a879');
+
+    // Kepala & Wajah
+    px(cx - 5, cy - 51 + breathe, 12, 12, '#e0a879');
+    if (!blink) {
+      px(cx - 2, cy - 46 + breathe, 2, 2, '#140c08');
+      px(cx + 3, cy - 46 + breathe, 2, 2, '#140c08');
+    } else {
+      px(cx - 2, cy - 45 + breathe, 2, 1, '#6e4730');
+      px(cx + 3, cy - 45 + breathe, 2, 1, '#6e4730');
+    }
+
+    // Songkok Recca
+    px(cx - 6, cy - 56 + breathe, 14, 6, '#1a181c');
+    px(cx - 6, cy - 52 + breathe, 14, 2, '#e0a943');
+
+    // Kunang-kunang bercahaya
+    fireflies.forEach(f => {
+      const fx = (f.x + t * 8 * f.speed) % W;
+      const fy = f.y + Math.sin(t * 2 + f.phase) * 5;
+      const glow = Math.sin(t * 4 + f.phase) > 0;
+      if (glow) {
+        px(fx - 1, fy - 1, 3, 3, 'rgba(180, 255, 100, 0.35)');
+        px(fx, fy, 1, 1, '#eaff96');
+      }
+    });
+  }
+
+  // Setup WebGL untuk Efek Layar TV Tabung (CRT Shader)
+  const glCanvas = document.getElementById('glcanvas');
+  const gl = glCanvas.getContext('webgl');
+
+  const vsSource = `
+    attribute vec2 aPos;
+    varying vec2 vUv;
+    void main() {
+      vUv = aPos * 0.5 + 0.5;
+      vUv.y = 1.0 - vUv.y;
+      gl_Position = vec4(aPos, 0.0, 1.0);
+    }
+  `;
+
+  const fsSource = `
+    precision mediump float;
+    uniform sampler2D uTex;
+    uniform float uTime;
+    varying vec2 vUv;
+
+    vec2 curve(vec2 uv) {
+      uv = uv * 2.0 - 1.0;
+      vec2 offset = abs(uv.yx) / vec2(4.5, 3.6);
+      uv = uv + uv * offset * offset;
+      return uv * 0.5 + 0.5;
+    }
+
+    void main() {
+      vec2 uv = curve(vUv);
+
+      if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        gl_FragColor = vec4(0.01, 0.01, 0.015, 1.0);
+        return;
+      }
+
+      float blur = 0.0028;
+      float shift = 0.0020;
+
+      vec3 col;
+      col.r = texture2D(uTex, uv + vec2(shift, 0.0)).r;
+      col.g = texture2D(uTex, uv).g;
+      col.b = texture2D(uTex, uv - vec2(shift, 0.0)).b;
+
+      vec3 left  = texture2D(uTex, uv - vec2(blur, 0.0)).rgb;
+      vec3 right = texture2D(uTex, uv + vec2(blur, 0.0)).rgb;
+      col = col * 0.55 + (left + right) * 0.225;
+
+      vec3 glow = max(col - 0.52, 0.0) * 1.45;
+      col += glow;
+
+      float scanline = sin(uv.y * 240.0 * 3.14159 * 2.0) * 0.13;
+      col -= scanline;
+
+      float grille = sin(uv.x * 320.0 * 3.14159 * 3.0) * 0.035;
+      col -= grille;
+
+      float vig = uv.x * uv.y * (1.0 - uv.x) * (1.0 - uv.y);
+      col *= clamp(pow(16.0 * vig, 0.24), 0.0, 1.0);
+
+      col *= 0.985 + 0.015 * sin(uTime * 28.0);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `;
+
+  function compileShader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return s;
+  }
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSource));
+  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSource));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const aPos = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  const uTime = gl.getUniformLocation(prog, 'uTime');
+
+  function resize() {
+    glCanvas.width = window.innerWidth;
+    glCanvas.height = window.innerHeight;
+    gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function loop(now) {
+    const t = now * 0.001;
+    drawScene(t);
+
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gameCanvas);
+    gl.uniform1f(uTime, t);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+</script>
+</body>
+</html>
