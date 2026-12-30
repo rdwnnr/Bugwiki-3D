@@ -379,6 +379,7 @@ export default function App() {
   const [adminSubsLoading, setAdminSubsLoading] = useState(false);
   const [adminSubsError, setAdminSubsError] = useState<string | null>(null);
   const presenceWarnedRef = useRef(false);
+  const presenceBackoffUntilRef = useRef(0);
   const [usersModalOpen, setUsersModalOpen] = useState(false);
   const [selectedProfileUid, setSelectedProfileUid] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
@@ -768,7 +769,57 @@ export default function App() {
 
   // Sync Firebase Auth state & ensure user profile + private PII doc exist
   useEffect(() => {
+    const BUILD_STORAGE_KEY = 'bugwiki_app_build_id';
+    const currentBuildId = typeof __APP_BUILD_ID__ === 'string' ? __APP_BUILD_ID__ : 'dev';
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      // Force-logout ALL users (including Atmin) whenever a fresh build is loaded
+      let storedBuildId: string | null = null;
+      try {
+        storedBuildId = localStorage.getItem(BUILD_STORAGE_KEY);
+      } catch {
+        storedBuildId = null;
+      }
+      if (storedBuildId !== currentBuildId) {
+        try {
+          localStorage.setItem(BUILD_STORAGE_KEY, currentBuildId);
+        } catch {
+          // ignore storage errors
+        }
+        if (fbUser) {
+          const staleUid = fbUser.uid;
+          isLeavingRef.current = true;
+          try {
+            const tok = await fbUser.getIdToken();
+            if (tok) {
+              idTokenRef.current = tok;
+              sendOfflineBeacon(staleUid);
+            }
+          } catch {
+            // ignore token errors during forced build logout
+          }
+          void deleteDoc(doc(db, 'presence', staleUid)).catch(() => {});
+          void updateDoc(doc(db, 'users', staleUid), {
+            isOnline: false,
+            lastSeenAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+          setUserProfile(null);
+          setFirebaseUser(null);
+          setMySubmissions([]);
+          setAllSubmissions([]);
+          setSyncStatusByMsg({});
+          autoSyncedUidRef.current = null;
+          mySubsLoadedForUidRef.current = null;
+          setAuthReady(true);
+          try {
+            await signOut(auth);
+          } catch {
+            // ignore signOut errors
+          }
+          return;
+        }
+      }
+
       setFirebaseUser(fbUser);
       setAuthReady(true);
       if (!fbUser) {
@@ -776,6 +827,7 @@ export default function App() {
         exitBeaconSentRef.current = false;
         idTokenRef.current = '';
         presenceWarnedRef.current = false;
+        presenceBackoffUntilRef.current = 0;
         lastPresenceSentRef.current = {sig: '', at: 0};
         setUserProfile(null);
         setMySubmissions([]);
@@ -1082,8 +1134,36 @@ export default function App() {
           };
         });
         presenceLoadedRef.current = true;
+        const selfUid = auth.currentUser?.uid;
         onlineUsersRef.current = rows;
-        setOnlineUsers(rows);
+        setOnlineUsers((prev) => {
+          if (!selfUid || prev.length !== rows.length) return rows;
+          for (let i = 0; i < rows.length; i++) {
+            const a = prev[i];
+            const b = rows[i];
+            if (a.uid !== b.uid) return rows;
+            if (
+              a.displayName !== b.displayName ||
+              a.role !== b.role ||
+              a.gender !== b.gender ||
+              a.dialect !== b.dialect ||
+              a.suitColor !== b.suitColor
+            ) {
+              return rows;
+            }
+            if (
+              b.uid !== selfUid &&
+              (a.x !== b.x ||
+                a.y !== b.y ||
+                a.dir !== b.dir ||
+                a.moving !== b.moving ||
+                a.updatedAtMs !== b.updatedAtMs)
+            ) {
+              return rows;
+            }
+          }
+          return prev;
+        });
       },
       (error) => {
         console.warn('Presence listener error:', error);
@@ -1096,7 +1176,7 @@ export default function App() {
         onlineUsersRef.current = next;
         return next.length === prev.length ? prev : next;
       });
-    }, 15_000);
+    }, 10_000);
     return () => {
       unsub();
       window.clearInterval(pruneId);
@@ -1121,17 +1201,34 @@ export default function App() {
           60,
         ) || 'Kontributor';
       const dialect = (userProfile?.dialect || '').slice(0, 40);
-      const safeX = Math.max(0, Math.min(600, Math.round(pos.x)));
-      const safeY = Math.max(0, Math.min(400, Math.round(pos.y)));
+      const safeRawX = Number.isFinite(pos.x) ? pos.x : 240;
+      const safeRawY = Number.isFinite(pos.y) ? pos.y : 147;
+      const safeX = Math.max(0, Math.min(600, Math.round(safeRawX * 100) / 100));
+      const safeY = Math.max(0, Math.min(400, Math.round(safeRawY * 100) / 100));
       const gender: UserGender = userProfile?.gender || guestGender;
       const sig = `${displayName}|${role}|${gender}|${dialect}|${safeX}|${safeY}|${pos.dir}|${pos.moving ? 1 : 0}`;
       const now = Date.now();
-      if (!force && sig === lastPresenceSentRef.current.sig && now - lastPresenceSentRef.current.at < 14_000) {
+      const prevSelf = onlineUsersRef.current.find((p) => p.uid === uid);
+      const poseFlipped = Boolean(prevSelf) && Boolean(prevSelf?.moving) !== Boolean(pos.moving);
+      if (!force && now < presenceBackoffUntilRef.current) {
+        return;
+      }
+      if (!force && !poseFlipped && sig === lastPresenceSentRef.current.sig && now - lastPresenceSentRef.current.at < 24_000) {
+        return;
+      }
+      // Sustainable cross-device Firestore sync (~380ms while moving + immediate start/stop!)
+      if (!force && !poseFlipped && now - lastPresenceSentRef.current.at < 380) {
         return;
       }
       lastPresenceSentRef.current = {sig, at: now};
 
-      // Optimistically reflect self as Online in UI right away before server ack
+      const existingSelf = prevSelf;
+      const profileChanged =
+        !existingSelf ||
+        existingSelf.displayName !== displayName ||
+        existingSelf.role !== role ||
+        existingSelf.gender !== gender ||
+        existingSelf.dialect !== dialect;
       const optimisticEntry: PresenceEntry = {
         uid,
         displayName,
@@ -1145,11 +1242,15 @@ export default function App() {
         gender,
         updatedAtMs: now,
       };
-      setOnlineUsers((prev) => {
-        const next = [optimisticEntry, ...prev.filter((p) => p.uid !== uid)];
-        onlineUsersRef.current = next;
-        return next;
-      });
+      if (force || profileChanged) {
+        setOnlineUsers((prev) => {
+          const next = [optimisticEntry, ...prev.filter((p) => p.uid !== uid)];
+          onlineUsersRef.current = next;
+          return next;
+        });
+      } else {
+        onlineUsersRef.current = [optimisticEntry, ...onlineUsersRef.current.filter((p) => p.uid !== uid)];
+      }
 
       void setDoc(doc(db, 'presence', uid), {
         uid,
@@ -1163,13 +1264,28 @@ export default function App() {
         moving: Boolean(pos.moving),
         gender,
         updatedAt: serverTimestamp(),
-      }).catch((err) => {
-        console.warn('Gagal update presence:', err);
-        if (!presenceWarnedRef.current) {
-          presenceWarnedRef.current = true;
-          showToast(`Status online gagal disinkronkan: ${formatFriendlyFirestoreError(err)}`);
-        }
-      });
+      })
+        .then(() => {
+          presenceBackoffUntilRef.current = 0;
+          presenceWarnedRef.current = false;
+        })
+        .catch((err) => {
+          console.warn('Gagal update presence:', err);
+          // Clear cached signature so the next move/heartbeat cleanly retries the resting position
+          lastPresenceSentRef.current = {sig: '', at: 0};
+          const code = String((err as {code?: string} | null)?.code || '').toLowerCase();
+          if (code.includes('resource-exhausted') || code.includes('quota') || code.includes('rate')) {
+            presenceBackoffUntilRef.current = Date.now() + 12_000;
+          } else if (code.includes('permission-denied') || code.includes('unauthenticated')) {
+            presenceBackoffUntilRef.current = Date.now() + 15_000;
+          } else {
+            presenceBackoffUntilRef.current = Date.now() + 3_000;
+          }
+          if (!presenceWarnedRef.current) {
+            presenceWarnedRef.current = true;
+            showToast(`Status online gagal disinkronkan: ${formatFriendlyFirestoreError(err)}`);
+          }
+        });
     },
     [firebaseUser, isAtmin, userProfile?.displayName, userProfile?.role, userProfile?.dialect, userProfile?.gender, guestGender, showToast],
   );
@@ -2349,6 +2465,7 @@ export default function App() {
       isLeavingRef.current = false;
       exitBeaconSentRef.current = false;
       presenceWarnedRef.current = false;
+      presenceBackoffUntilRef.current = 0;
       void res.user
         .getIdToken()
         .then((tok) => {

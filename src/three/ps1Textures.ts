@@ -113,55 +113,163 @@ function seededRandom(seed: number): () => number {
   };
 }
 
-/** Rich late-afternoon CGI meadow grass with moody olive-emerald depth & subtle Bryce 3D grain */
+/** Deterministic fast hash in [0,1) for seamless tileable terrain noise */
+function hashTile(ix: number, iy: number, period: number, seed: number): number {
+  const px = ((ix % period) + period) % period;
+  const py = ((iy % period) + period) % period;
+  let h = (Math.imul(px, 374761393) + Math.imul(py, 668265263) + Math.imul(seed, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+/** Seamless tileable smoothstep value noise in [0,1] */
+function tileValueNoise(u: number, v: number, freq: number, seed: number): number {
+  const x = u * freq;
+  const y = v * freq;
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const fx = x - x0;
+  const fy = y - y0;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const n00 = hashTile(x0, y0, freq, seed);
+  const n10 = hashTile(x0 + 1, y0, freq, seed);
+  const n01 = hashTile(x0, y0 + 1, freq, seed);
+  const n11 = hashTile(x0 + 1, y0 + 1, freq, seed);
+  const top = n00 + (n10 - n00) * sx;
+  const bot = n01 + (n11 - n01) * sx;
+  return top + (bot - top) * sy;
+}
+
+/** Multi-octave seamless tileable fBm noise in [0,1] */
+function fbmTile(u: number, v: number, baseFreq: number, seed: number): number {
+  let sum = 0;
+  let amp = 0.5;
+  let norm = 0;
+  let freq = baseFreq;
+  for (let o = 0; o < 4; o++) {
+    sum += tileValueNoise(u, v, freq, seed + o * 97) * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2;
+  }
+  return sum / norm;
+}
+
+/** Smooth mipmapped ground texture so terrain never shows big blocky squares */
+function finalizeHiDefGroundTexture(
+  canvas: HTMLCanvasElement,
+  repeatX = 1,
+  repeatY = 1,
+): THREE.CanvasTexture {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.wrapS = repeatX > 1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.wrapT = repeatY > 1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  if (repeatX > 1 || repeatY > 1) {
+    tex.repeat.set(repeatX, repeatY);
+  }
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Smooth seamless natural meadow grass with fine organic turf, humus & pebbles (no blocky squares) */
 export function createGrassTexture(repeatX = 8, repeatY = 8): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(128, 128);
-  const rand = seededRandom(4217);
+  const size = 256;
+  const [c, ctx] = makeCanvas(size, size);
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
 
-  ctx.fillStyle = '#3b6b34';
-  ctx.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const macro = fbmTile(u, v, 4, 17);
+      const mid = fbmTile(u, v, 10, 53);
+      const micro = fbmTile(u, v, 24, 131);
+      const grit = hashTile(x, y, size, 991);
 
-  // Soft mottled mossy olive & warm sunlit sage patches
-  for (let y = 0; y < 128; y += 8) {
-    for (let x = 0; x < 128; x += 8) {
-      const r = rand();
-      if (r < 0.25) ctx.fillStyle = '#487d38';
-      else if (r < 0.48) ctx.fillStyle = '#2f592c';
-      else if (r < 0.66) ctx.fillStyle = '#5c8c3d';
-      else if (r < 0.78) ctx.fillStyle = '#355c35';
-      else continue;
-      ctx.fillRect(x, y, 8, 8);
+      let r = 46 + macro * 26 + mid * 22 + micro * 16 + (grit - 0.5) * 14;
+      let g = 76 + macro * 34 + mid * 30 + micro * 18 + (grit - 0.5) * 16;
+      let b = 34 + macro * 12 + mid * 14 + micro * 10 + (grit - 0.5) * 10;
+
+      // Subtle warm organic earth patches breaking through thin grass
+      if (macro < 0.36 && mid < 0.48) {
+        const soilMix = Math.min(1, (0.38 - macro) * 3.8 * (0.5 - mid) * 3.4);
+        const sr = 92 + micro * 26 + (grit - 0.5) * 12;
+        const sg = 72 + micro * 20 + (grit - 0.5) * 10;
+        const sb = 46 + micro * 14 + (grit - 0.5) * 8;
+        r = r * (1 - soilMix) + sr * soilMix;
+        g = g * (1 - soilMix) + sg * soilMix;
+        b = b * (1 - soilMix) + sb * soilMix;
+      }
+
+      const i = (y * size + x) * 4;
+      d[i] = Math.max(0, Math.min(255, Math.round(r)));
+      d[i + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      d[i + 2] = Math.max(0, Math.min(255, Math.round(b)));
+      d[i + 3] = 255;
     }
   }
+  ctx.putImageData(img, 0, 0);
 
-  // Fine glossy blade tufts catching warm golden-hour angle
-  for (let i = 0; i < 180; i++) {
-    const x = Math.floor(rand() * 124);
-    const y = Math.floor(rand() * 124);
+  const rand = seededRandom(4217);
+
+  // Subtle organic earth clods, pebbles & dry grass litter
+  for (let i = 0; i < 360; i++) {
+    const px = rand() * size;
+    const py = rand() * size;
+    const rad = 0.7 + rand() * 1.8;
+    const roll = rand();
+    ctx.fillStyle =
+      roll < 0.38
+        ? 'rgba(72, 54, 34, 0.32)'
+        : roll < 0.72
+          ? 'rgba(128, 108, 72, 0.26)'
+          : 'rgba(142, 134, 118, 0.28)';
+    ctx.beginPath();
+    ctx.arc(px, py, rad, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Fine directional grass blades with natural shading
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 950; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const len = 3 + rand() * 5.0;
+    const lean = (rand() - 0.5) * 4.0;
     const r = rand();
-    ctx.fillStyle = r > 0.58 ? '#87ab48' : r > 0.25 ? '#264724' : '#658f42';
-    ctx.fillRect(x, y, 2, 3);
-    ctx.fillRect(x + 2, y + 1, 1, 2);
+    ctx.lineWidth = 0.7 + rand() * 0.85;
+    ctx.strokeStyle =
+      r > 0.76
+        ? 'rgba(142, 178, 78, 0.52)'
+        : r > 0.45
+          ? 'rgba(92, 136, 56, 0.46)'
+          : r > 0.22
+            ? 'rgba(42, 74, 32, 0.50)'
+            : 'rgba(154, 136, 78, 0.34)';
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + lean * 0.5, y - len * 0.55, x + lean, y - len);
+    ctx.stroke();
   }
 
-  // Delicate warm-gold & lavender-cream wildflower specks
-  const flowerColors = ['#ffd98c', '#ffe8b5', '#d9ccf2', '#f7b2a8'];
-  for (let i = 0; i < 18; i++) {
-    const x = Math.floor(rand() * 122) + 3;
-    const y = Math.floor(rand() * 122) + 3;
+  // Delicate clover & sunlit wildflower specks
+  const flowerColors = ['rgba(255, 224, 142, 0.68)', 'rgba(248, 238, 198, 0.64)', 'rgba(218, 206, 240, 0.56)'];
+  for (let i = 0; i < 36; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
     ctx.fillStyle = flowerColors[i % flowerColors.length];
-    ctx.fillRect(x, y, 2, 2);
+    ctx.beginPath();
+    ctx.arc(x, y, 0.9 + rand() * 0.8, 0, Math.PI * 2);
+    ctx.fill();
   }
 
-  // Subtle 90s CGI micro-dither speckles
-  for (let i = 0; i < 320; i++) {
-    const x = Math.floor(rand() * 128);
-    const y = Math.floor(rand() * 128);
-    ctx.fillStyle = rand() > 0.5 ? 'rgba(255, 224, 150, 0.08)' : 'rgba(18, 22, 42, 0.12)';
-    ctx.fillRect(x, y, 1, 1);
-  }
-
-  return finalizePs2Texture(c, repeatX, repeatY, true, 6, 1.05);
+  return finalizeHiDefGroundTexture(c, repeatX, repeatY);
 }
 
 /** Moody Bryce 3D late-afternoon indigo-teal ocean with glittering golden sunset ripples */
@@ -235,7 +343,7 @@ export function createDirtPathTexture(repeatX = 2, repeatY = 2): THREE.CanvasTex
  * Mapped over world region x: [-22, 22] (44m wide), z: [-31, 17] (48m deep).
  */
 export function createVillageDirtOverlayTexture(): THREE.CanvasTexture {
-  const size = 512;
+  const size = 256;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
@@ -331,7 +439,7 @@ export function createVillageDirtOverlayTexture(): THREE.CanvasTexture {
       ctx.arc(px, py, r, 0, Math.PI * 2);
       ctx.fill();
     }
-    const core = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.max(rx, ry) * 0.92);
+    const core = ctx.createRadialGradient(cx, cy, 2, cx, cy, Math.max(rx, ry) * 0.92);
     core.addColorStop(0.0, 'rgba(242, 224, 184, 0.68)');
     core.addColorStop(0.62, 'rgba(222, 198, 154, 0.36)');
     core.addColorStop(1.0, 'rgba(192, 178, 128, 0.0)');
@@ -385,31 +493,44 @@ export function createVillageDirtOverlayTexture(): THREE.CanvasTexture {
     [14.0, -27.8],
   ], 1.3); // Scenic curving coastal trail toward wooden Pinisi jetty
 
-  // Light subtle soil pebbles & organic dry leaf speckles only where dirt alpha already exists
+  // Smooth organic soil grain, damp crevices, river pebbles & creeping moss (no blocky 128x128 squares!)
   ctx.globalCompositeOperation = 'source-atop';
-  for (let i = 0; i < 1600; i++) {
+  const imgData = ctx.getImageData(0, 0, size, size);
+  const pxData = imgData.data;
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      if (pxData[i + 3] < 8) continue;
+      const u = x / size;
+      const soilN = fbmTile(u, v, 8, 211);
+      const fineN = fbmTile(u, v, 24, 307);
+      const speck = hashTile(x, y, size, 773);
+      const shade = 0.80 + soilN * 0.22 + fineN * 0.14 + (speck - 0.5) * 0.12;
+      pxData[i] = Math.max(0, Math.min(255, Math.round(pxData[i] * shade + (fineN - 0.5) * 12)));
+      pxData[i + 1] = Math.max(0, Math.min(255, Math.round(pxData[i + 1] * shade * 0.96 + (soilN - 0.5) * 10)));
+      pxData[i + 2] = Math.max(0, Math.min(255, Math.round(pxData[i + 2] * shade * 0.9 + (speck - 0.5) * 8)));
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  for (let i = 0; i < 1200; i++) {
     const px = rand() * size;
     const py = rand() * size;
     const r = rand();
-    if (r < 0.35) ctx.fillStyle = 'rgba(116, 94, 68, 0.32)';
-    else if (r < 0.72) ctx.fillStyle = 'rgba(196, 172, 138, 0.28)';
-    else if (r < 0.9) ctx.fillStyle = 'rgba(98, 120, 82, 0.26)'; // creeping grass flecks at edges
-    else ctx.fillStyle = 'rgba(148, 132, 108, 0.34)'; // tiny pebbles
-    const s = 1.5 + rand() * 3.8;
+    if (r < 0.34) ctx.fillStyle = 'rgba(96, 68, 44, 0.32)';
+    else if (r < 0.64) ctx.fillStyle = 'rgba(186, 152, 112, 0.26)';
+    else if (r < 0.82) ctx.fillStyle = 'rgba(78, 106, 56, 0.28)';
+    else if (r < 0.94) ctx.fillStyle = 'rgba(138, 126, 108, 0.38)';
+    else ctx.fillStyle = 'rgba(208, 188, 158, 0.32)';
+    const s = 0.55 + rand() * 1.4;
     ctx.beginPath();
-    ctx.arc(px, py, s, 0, Math.PI * 2);
+    ctx.ellipse(px, py, s * (0.8 + rand() * 0.55), s * 0.72, rand() * Math.PI, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalCompositeOperation = 'source-over';
 
-  const dithered = ditherAndQuantizeCanvas(canvas, 6, 0.95, false, 128, 128);
-  const tex = new THREE.CanvasTexture(dithered);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.magFilter = THREE.NearestFilter;
-  tex.minFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.needsUpdate = true;
-  return tex;
+  return finalizeHiDefGroundTexture(canvas, 1, 1);
 }
 
 /** Warm honey-teak / ironwood planks for Rumah Panggung & Balai-Balai */
@@ -922,41 +1043,91 @@ export function createTreeBarkTexture(): THREE.CanvasTexture {
 
 /** Packed dark earth, humus, dry fallen leaves & rootlets beneath the ancient banyan tree */
 export function createOldTreeSoilTexture(): THREE.CanvasTexture {
-  const [c, ctx] = makeCanvas(128, 128);
+  const size = 256;
+  const [c, ctx] = makeCanvas(size, size);
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const macro = fbmTile(u, v, 4, 419);
+      const mid = fbmTile(u, v, 12, 503);
+      const micro = fbmTile(u, v, 24, 617);
+      const grit = hashTile(x, y, size, 881);
+
+      let r = 46 + macro * 26 + mid * 20 + micro * 15 + (grit - 0.5) * 14;
+      let g = 33 + macro * 18 + mid * 14 + micro * 11 + (grit - 0.5) * 11;
+      let b = 22 + macro * 12 + mid * 9 + micro * 8 + (grit - 0.5) * 8;
+
+      if (macro > 0.62 && mid > 0.52) {
+        const mMix = Math.min(0.62, (macro - 0.62) * 2.6 * (mid - 0.52) * 2.4);
+        r = r * (1 - mMix) + 46 * mMix;
+        g = g * (1 - mMix) + 68 * mMix;
+        b = b * (1 - mMix) + 32 * mMix;
+      }
+
+      const i = (y * size + x) * 4;
+      d[i] = Math.max(0, Math.min(255, Math.round(r)));
+      d[i + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      d[i + 2] = Math.max(0, Math.min(255, Math.round(b)));
+      d[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
   const rand = seededRandom(5591);
-
-  ctx.fillStyle = '#3b291d';
-  ctx.fillRect(0, 0, 128, 128);
-
-  // Subtle dark humus soil patches & dry sandy brown speckles
-  for (let i = 0; i < 360; i++) {
-    const x = rand() * 128;
-    const y = rand() * 128;
-    const r = 1 + rand() * 5;
+  for (let i = 0; i < 480; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 0.8 + rand() * 2.4;
     const roll = rand();
     ctx.fillStyle =
-      roll < 0.32 ? '#2b1d14' : roll < 0.65 ? '#4a3525' : roll < 0.86 ? '#5e4532' : '#755a41';
+      roll < 0.35
+        ? 'rgba(30, 20, 14, 0.40)'
+        : roll < 0.68
+          ? 'rgba(84, 62, 42, 0.34)'
+          : 'rgba(118, 98, 76, 0.36)';
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Scattered dry fallen ochre/brown leaves & fine woody twigs
-  for (let i = 0; i < 85; i++) {
-    const x = rand() * 128;
-    const y = rand() * 128;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 65; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const ang = rand() * Math.PI * 2;
+    const len = 5 + rand() * 13;
+    ctx.strokeStyle = rand() > 0.5 ? 'rgba(66, 46, 30, 0.65)' : 'rgba(98, 72, 48, 0.56)';
+    ctx.lineWidth = 0.9 + rand() * 1.1;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+    ctx.stroke();
+  }
+
+  for (let i = 0; i < 140; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
     const roll = rand();
-    ctx.fillStyle = roll < 0.4 ? '#6e4e2e' : roll < 0.78 ? '#876339' : '#4f3a29';
+    ctx.fillStyle =
+      roll < 0.35
+        ? 'rgba(104, 72, 42, 0.72)'
+        : roll < 0.72
+          ? 'rgba(138, 102, 54, 0.68)'
+          : 'rgba(82, 62, 38, 0.64)';
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(rand() * Math.PI);
     ctx.beginPath();
-    ctx.ellipse(0, 0, 3.2, 1.3, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 0, 3.6 + rand() * 1.8, 1.4 + rand() * 0.6, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
 
-  return finalizePs2Texture(c, 2, 2, true, 6, 1.0);
+  return finalizeHiDefGroundTexture(c, 2, 2);
 }
 
 /** Rich glossy afternoon emerald-jade tropical canopy texture (SGI slightly varnished leaf clusters) */
@@ -1408,6 +1579,173 @@ export function createBillboardLightGlowTexture(colorHex = '#ffdf85'): THREE.Can
   ctx.fillRect(12, 28, 40, 8);
 
   return finalizePs2Texture(c, 1, 1, true, 5, 1.15, false);
+}
+
+/**
+ * Painterly low-resolution 2D misty distant Sulawesi forest panorama with soft atmospheric
+ * fog fade and subtle organic grain (rendered in neutral sage-grayscale so time-of-day fog
+ * colors tint it naturally across pagi, siang, sore, malam, and tengah malam).
+ */
+export function createDistantMistyForestTexture(
+  variant: 'outer' | 'inner' = 'outer',
+): THREE.CanvasTexture {
+  const w = variant === 'outer' ? 360 : 384;
+  const h = variant === 'outer' ? 96 : 112;
+  const [c, ctx] = makeCanvas(w, h);
+  ctx.imageSmoothingEnabled = true;
+  ctx.clearRect(0, 0, w, h);
+
+  let s = variant === 'outer' ? 4219 : 8831;
+  const rand = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) | 0;
+    return ((s >>> 0) % 100000) / 100000;
+  };
+
+  // Layer 1: Faint rolling misty hill crest behind the forest line
+  ctx.fillStyle = variant === 'outer' ? 'rgba(206, 218, 214, 0.56)' : 'rgba(176, 198, 192, 0.62)';
+  ctx.beginPath();
+  ctx.moveTo(0, h);
+  for (let x = 0; x <= w; x += 6) {
+    const t = x / w;
+    const ridge =
+      Math.sin(t * Math.PI * 5 + (variant === 'outer' ? 0.5 : 1.9)) * (h * 0.14) +
+      Math.sin(t * Math.PI * 11 + 0.8) * (h * 0.06) +
+      Math.cos(t * Math.PI * 23) * (h * 0.025);
+    const y = h * (variant === 'outer' ? 0.44 : 0.52) - ridge;
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(w, h);
+  ctx.closePath();
+  ctx.fill();
+
+  // Layer 2: Soft misty tall distant Lontar palm silhouettes peeking above the canopy
+  const drawMistyPalm = (px: number, topY: number, scale: number, alpha: number, tone: string) => {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = tone;
+    ctx.fillStyle = tone;
+    ctx.lineWidth = Math.max(1.2, 2.0 * scale);
+    const lean = (rand() - 0.5) * 8 * scale;
+    ctx.beginPath();
+    ctx.moveTo(px, h);
+    ctx.quadraticCurveTo(px + lean * 0.5, (topY + h) * 0.54, px + lean, topY);
+    ctx.stroke();
+
+    const cx = px + lean;
+    const cy = topY;
+    const frondCount = 6;
+    for (let f = 0; f < frondCount; f++) {
+      const ang = (f / frondCount) * Math.PI * 2 + rand() * 0.25;
+      const len = (5.5 + rand() * 3.5) * scale;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.quadraticCurveTo(
+        cx + Math.cos(ang) * len * 0.6,
+        cy + Math.sin(ang) * len * 0.55 - 1.5,
+        cx + Math.cos(ang) * len,
+        cy + Math.sin(ang) * len * 0.72 + 1.8 * scale,
+      );
+      ctx.lineWidth = Math.max(1.4, 2.2 * scale);
+      ctx.stroke();
+    }
+    ctx.restore();
+  };
+
+  const palmCount = variant === 'outer' ? 20 : 26;
+  for (let i = 0; i < palmCount; i++) {
+    const px = (0.05 + (i / palmCount) * 0.9 + (rand() - 0.5) * 0.03) * w;
+    const sc = (variant === 'outer' ? 0.78 : 0.95) + rand() * 0.42;
+    const topY = h * (variant === 'outer' ? 0.14 : 0.18) + rand() * h * 0.24;
+    drawMistyPalm(
+      px,
+      topY,
+      sc,
+      variant === 'outer' ? 0.36 + rand() * 0.16 : 0.52 + rand() * 0.22,
+      variant === 'outer' ? '#b8cbc4' : '#7f9c92',
+    );
+  }
+
+  // Layer 3: Soft overlapping tropical canopy domes (far misty band)
+  const canopyFarCount = variant === 'outer' ? 54 : 62;
+  for (let i = 0; i < canopyFarCount; i++) {
+    const cx = (i / canopyFarCount) * w + (rand() - 0.5) * 8;
+    const rx = (variant === 'outer' ? 9 : 8) + rand() * 11;
+    const ry = rx * (0.62 + rand() * 0.42);
+    const cy = h * (variant === 'outer' ? 0.52 : 0.58) + (rand() - 0.4) * h * 0.18;
+    const shade = Math.round((variant === 'outer' ? 168 : 132) + rand() * 28);
+    ctx.fillStyle = `rgba(${shade - 10}, ${shade + 6}, ${shade}, ${variant === 'outer' ? 0.62 : 0.78})`;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, Math.PI, Math.PI * 2);
+    ctx.lineTo(cx + rx, h);
+    ctx.lineTo(cx - rx, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Layer 4: Deeper foreground treeline silhouettes grounding the horizon edge
+  const canopyNearCount = variant === 'outer' ? 44 : 56;
+  for (let i = 0; i < canopyNearCount; i++) {
+    const cx = (i / canopyNearCount) * w + (rand() - 0.5) * 7;
+    const rx = 7 + rand() * 10;
+    const ry = rx * (0.58 + rand() * 0.45);
+    const cy = h * (variant === 'outer' ? 0.68 : 0.7) + (rand() - 0.35) * h * 0.16;
+    const shade = Math.round((variant === 'outer' ? 132 : 92) + rand() * 24);
+    ctx.fillStyle = `rgba(${shade - 12}, ${shade + 4}, ${shade - 2}, ${variant === 'outer' ? 0.78 : 0.92})`;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, Math.PI, Math.PI * 2);
+    ctx.lineTo(cx + rx, h);
+    ctx.lineTo(cx - rx, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Solid misty base skirt so there's never a hard alpha cutout at ground level
+  const baseGrad = ctx.createLinearGradient(0, h * 0.56, 0, h);
+  baseGrad.addColorStop(0, variant === 'outer' ? 'rgba(182, 200, 194, 0)' : 'rgba(116, 140, 132, 0)');
+  baseGrad.addColorStop(0.55, variant === 'outer' ? 'rgba(202, 214, 212, 0.68)' : 'rgba(148, 168, 162, 0.56)');
+  baseGrad.addColorStop(1, variant === 'outer' ? 'rgba(222, 230, 228, 0.94)' : 'rgba(196, 208, 204, 0.88)');
+  ctx.fillStyle = baseGrad;
+  ctx.fillRect(0, h * 0.56, w, h * 0.44);
+
+  // Apply gentle low-resolution grain + atmospheric haze veil + soft coastal left/right edge fade
+  const img = ctx.getImageData(0, 0, w, h);
+  const d = img.data;
+  for (let y = 0; y < h; y++) {
+    const vy = y / Math.max(1, h - 1);
+    const mistLift = Math.pow(vy, 1.8) * (variant === 'outer' ? 0.36 : 0.22);
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const a = d[i + 3];
+      if (a < 2) continue;
+
+      // Soft horizontal fade at both open coastal arc ends so ocean vista opens seamlessly
+      const ux = x / Math.max(1, w - 1);
+      const edgeLeft = Math.min(1, ux / 0.09);
+      const edgeRight = Math.min(1, (1 - ux) / 0.09);
+      const edgeFade = Math.min(edgeLeft, edgeRight);
+      const smoothEdge = edgeFade * edgeFade * (3 - 2 * edgeFade);
+
+      // Subtle low-texture monochrome film grain + faint 4x4 Bayer texture
+      const bayer = (BAYER_4X4[(y & 3) * 4 + (x & 3)] / 16 - 0.5) * 10;
+      const grain = (rand() - 0.5) * 20 + bayer;
+
+      d[i] = Math.max(0, Math.min(255, d[i] + (228 - d[i]) * mistLift + grain));
+      d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + (234 - d[i + 1]) * mistLift + grain));
+      d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + (236 - d[i + 2]) * mistLift + grain));
+      d[i + 3] = Math.round(a * smoothEdge);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 /**

@@ -14,7 +14,7 @@ import type {
   UserProfile,
   UserRole,
 } from '../types';
-import {isPresenceOnline, isUserDocOnline} from '../utils/userUtils';
+import {getUniqueUserColor, isPresenceOnline, isUserDocOnline} from '../utils/userUtils';
 import {
   buildBugisCharacter,
   disposeBugisCharacter,
@@ -100,10 +100,31 @@ interface RemoteRigEntry {
   z: number;
   targetX: number;
   targetZ: number;
+  vx: number;
+  vz: number;
   yaw: number;
+  targetYaw: number;
   walkPhase: number;
   moving: boolean;
+  remoteMoving: boolean;
+  lastPacketMs: number;
   lastSeenMs: number;
+}
+
+interface LiveRemotePlayer {
+  uid: string;
+  displayName: string;
+  role: UserRole;
+  gender: UserGender;
+  suitColor: string;
+  x: number;
+  z: number;
+  yaw: number;
+  dir: Direction;
+  moving: boolean;
+  seq: number;
+  updatedAt: number;
+  receivedAtMs: number;
 }
 
 const NPC_META: Record<Exclude<RoomId, 'anomaly'>, {gender: UserGender; seed: string}> = {
@@ -141,6 +162,20 @@ function yawToDirection(yaw: number): Direction {
   if (a > Math.PI / 4 && a <= (3 * Math.PI) / 4) return 'right';
   if (a < -Math.PI / 4 && a >= (-3 * Math.PI) / 4) return 'left';
   return 'up';
+}
+
+function directionToYaw(dir: Direction): number {
+  if (dir === 'up') return Math.PI;
+  if (dir === 'right') return Math.PI / 2;
+  if (dir === 'left') return -Math.PI / 2;
+  return 0;
+}
+
+/** Bounded shortest-angle difference in [-PI, PI] (safe against NaN/Infinity) */
+function wrapAngleDiff(target: number, current: number): number {
+  if (!Number.isFinite(target) || !Number.isFinite(current)) return 0;
+  const tau = Math.PI * 2;
+  return ((((target - current) + Math.PI) % tau) + tau) % tau - Math.PI;
 }
 
 function pickFallbackGender(uid: string): UserGender {
@@ -230,6 +265,14 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
   const madingDirtyRef = useRef(false);
   const handledTeleportRef = useRef<number>(-1);
   const cameraOrbitRef = useRef({yaw: 0, pitch: 0.34, zoom: 1.0});
+  const liveRemoteMapRef = useRef<Map<string, LiveRemotePlayer>>(new Map());
+  const fsPresenceArrivedRef = useRef<Map<string, {sig: string; atMs: number}>>(new Map());
+  const recentlyLeftAtRef = useRef<Map<string, number>>(new Map());
+  const seenOnlineUidsRef = useRef<Set<string>>(new Set());
+  const usersDirtyRef = useRef(true);
+  const liveSessionIdRef = useRef<string>('');
+  const liveSeqRef = useRef<number>(0);
+  const liveEmitMoveRef = useRef<((force?: boolean) => void) | null>(null);
 
   useEffect(() => {
     chatFontRef.current = lontaraMacaFontFamily || null;
@@ -319,10 +362,208 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
   }, [chatPopup]);
   useEffect(() => {
     onlineUsersRef.current = onlineUsers;
+    const now = Date.now();
+    const aliveIds = new Set<string>();
+    for (const p of onlineUsers) {
+      if (!p.uid) continue;
+      aliveIds.add(p.uid);
+      const sig = `${p.x}|${p.y}|${p.dir}|${p.moving ? 1 : 0}`;
+      const prev = fsPresenceArrivedRef.current.get(p.uid);
+      if (!prev || prev.sig !== sig) {
+        fsPresenceArrivedRef.current.set(p.uid, {sig, atMs: now});
+        // Clear stale SSE leave suppression if Firestore clearly updated with fresh movement
+        if (prev && p.uid !== currentUidRef.current) {
+          recentlyLeftAtRef.current.delete(p.uid);
+        }
+      }
+    }
+    for (const k of Array.from(fsPresenceArrivedRef.current.keys())) {
+      if (!aliveIds.has(k)) fsPresenceArrivedRef.current.delete(k);
+    }
+    usersDirtyRef.current = true;
   }, [onlineUsers]);
   useEffect(() => {
     registeredUsersRef.current = registeredUsers;
+    usersDirtyRef.current = true;
   }, [registeredUsers]);
+
+  // Real-time SSE multi-user stream (~75ms movement sync & immediate leave removal on offline/close)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    const uid = currentUserUid || '';
+    const sid =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `s_${Math.random().toString(36).slice(2)}_${Date.now()}`;
+    liveSessionIdRef.current = sid;
+
+    const sendMove = (force = false) => {
+      if (!uid) return;
+      const ps = playerStateRef.current;
+      if (!Number.isFinite(ps.x) || !Number.isFinite(ps.z)) return;
+      const role = currentRoleRef.current;
+      const palette = getUniqueUserColor(uid, role);
+      liveSeqRef.current += 1;
+      const body = {
+        uid,
+        sid,
+        seq: liveSeqRef.current,
+        displayName: (currentLabelRef.current || 'Kontributor').slice(0, 60),
+        role,
+        gender: currentGenderRef.current,
+        suitColor: palette.suit,
+        x: Math.round(ps.x * 100) / 100,
+        z: Math.round(ps.z * 100) / 100,
+        yaw: Math.round((Number.isFinite(ps.yaw) ? ps.yaw : 0) * 1000) / 1000,
+        dir: yawToDirection(ps.yaw),
+        moving: Boolean(ps.moving),
+        force,
+      };
+      void fetch('/api/world/move', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+      }).catch(() => {});
+    };
+    liveEmitMoveRef.current = sendMove;
+
+    const sendLeave = () => {
+      if (!uid) return;
+      const payload = JSON.stringify({uid, sid});
+      let sent = false;
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          sent = navigator.sendBeacon('/api/world/leave', new Blob([payload], {type: 'application/json'}));
+        }
+      } catch {
+        sent = false;
+      }
+      if (!sent) {
+        void fetch('/api/world/leave', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: payload,
+          keepalive: true,
+        }).catch(() => {});
+      }
+    };
+
+    const params = new URLSearchParams();
+    if (uid) {
+      params.set('uid', uid);
+      params.set('sid', sid);
+    }
+    const qs = params.toString();
+    const es = new EventSource(qs ? `/api/world/stream?${qs}` : '/api/world/stream');
+
+    const ingestPlayer = (raw: Partial<LiveRemotePlayer>) => {
+      if (!raw || typeof raw.uid !== 'string' || !raw.uid || raw.uid === uid) return;
+      const x = Number(raw.x);
+      const z = Number(raw.z);
+      if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+      const now = Date.now();
+      const role: UserRole = raw.role === 'atmin' || raw.role === 'admin' ? raw.role : 'user';
+      const gender: UserGender = raw.gender === 'female' ? 'female' : 'male';
+      const dir: Direction =
+        raw.dir === 'up' || raw.dir === 'down' || raw.dir === 'left' || raw.dir === 'right' ? raw.dir : 'down';
+      const yaw = Number.isFinite(Number(raw.yaw)) ? Number(raw.yaw) : directionToYaw(dir);
+      const palette = getUniqueUserColor(raw.uid, role);
+      const incomingSeq = Number.isFinite(Number(raw.seq)) ? Math.floor(Number(raw.seq)) : 0;
+      const prevLive = liveRemoteMapRef.current.get(raw.uid);
+      if (prevLive && incomingSeq > 0 && prevLive.seq > 0 && incomingSeq < prevLive.seq && now - prevLive.receivedAtMs < 5_000) {
+        return;
+      }
+      liveRemoteMapRef.current.set(raw.uid, {
+        uid: raw.uid,
+        displayName: typeof raw.displayName === 'string' && raw.displayName ? raw.displayName : 'Kontributor',
+        role,
+        gender,
+        suitColor: typeof raw.suitColor === 'string' && raw.suitColor.startsWith('#') ? raw.suitColor : palette.suit,
+        x,
+        z,
+        yaw,
+        dir,
+        moving: Boolean(raw.moving),
+        seq: incomingSeq,
+        updatedAt: Number(raw.updatedAt) || now,
+        receivedAtMs: now,
+      });
+      recentlyLeftAtRef.current.delete(raw.uid);
+      seenOnlineUidsRef.current.add(raw.uid);
+      usersDirtyRef.current = true;
+    };
+
+    es.onopen = () => {
+      if (uid) sendMove(true);
+    };
+
+    es.addEventListener('snapshot', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as {players?: Array<Partial<LiveRemotePlayer>>};
+        const nextIds = new Set<string>();
+        if (Array.isArray(parsed.players)) {
+          for (const p of parsed.players) {
+            if (p?.uid && p.uid !== uid) {
+              nextIds.add(p.uid);
+              ingestPlayer(p);
+            }
+          }
+        }
+        // Clear any previously cached live players not present in the fresh snapshot
+        for (const existingUid of Array.from(liveRemoteMapRef.current.keys())) {
+          if (!nextIds.has(existingUid)) {
+            liveRemoteMapRef.current.delete(existingUid);
+          }
+        }
+        usersDirtyRef.current = true;
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    es.addEventListener('move', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as Partial<LiveRemotePlayer>;
+        ingestPlayer(parsed);
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    es.addEventListener('leave', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as {uid?: string};
+        if (parsed?.uid) {
+          liveRemoteMapRef.current.delete(parsed.uid);
+          recentlyLeftAtRef.current.set(parsed.uid, Date.now());
+          usersDirtyRef.current = true;
+        }
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    // Periodic keepalive ping so idle signed-in players remain visible across devices
+    const keepaliveId = uid ? window.setInterval(() => sendMove(false), 18_000) : 0;
+
+    const onUnload = () => {
+      sendLeave();
+      es.close();
+    };
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+
+    if (uid) sendMove(true);
+
+    return () => {
+      if (keepaliveId) window.clearInterval(keepaliveId);
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      sendLeave();
+      liveEmitMoveRef.current = null;
+      es.close();
+    };
+  }, [currentUserUid]);
   useEffect(() => {
     if (
       currentUidRef.current !== currentUserUid ||
@@ -764,16 +1005,42 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
 
       const raycaster = new THREE.Raycaster();
       const pointerNdc = new THREE.Vector2();
+      const activePointers = new Map<number, {x: number; y: number}>();
       let isDragging = false;
+      let dragPointerId: number | null = null;
+      let isPinching = false;
+      let wasPinching = false;
+      let lastPinchDist = 0;
       let dragMoved = false;
       let dragStartX = 0;
       let dragStartY = 0;
       let dragStartYaw = 0;
       let dragStartPitch = 0;
 
+      const getPinchDistance = (): number => {
+        const pts = Array.from(activePointers.values());
+        if (pts.length < 2) return 0;
+        return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      };
+
       const onPointerDown = (e: PointerEvent) => {
-        if (e.button !== 0) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        activePointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
+
+        if (activePointers.size >= 2) {
+          isPinching = true;
+          wasPinching = true;
+          isDragging = false;
+          dragPointerId = null;
+          dragMoved = true;
+          lastPinchDist = getPinchDistance();
+          return;
+        }
+
+        wasPinching = false;
+        isPinching = false;
         isDragging = true;
+        dragPointerId = e.pointerId;
         dragMoved = false;
         dragStartX = e.clientX;
         dragStartY = e.clientY;
@@ -781,7 +1048,26 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
         dragStartPitch = cameraOrbitRef.current.pitch;
       };
       const onPointerMove = (e: PointerEvent) => {
-        if (!isDragging) return;
+        if (activePointers.has(e.pointerId)) {
+          activePointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
+        }
+
+        if (activePointers.size >= 2) {
+          if (activeRoomRef.current) return;
+          const curDist = getPinchDistance();
+          if (lastPinchDist > 8 && curDist > 8) {
+            const ratio = lastPinchDist / curDist;
+            cameraOrbitRef.current.zoom = THREE.MathUtils.clamp(
+              cameraOrbitRef.current.zoom * ratio,
+              0.45,
+              2.5,
+            );
+          }
+          lastPinchDist = curDist;
+          return;
+        }
+
+        if (!isDragging || isPinching || e.pointerId !== dragPointerId) return;
         const dx = e.clientX - dragStartX;
         const dy = e.clientY - dragStartY;
         if (Math.hypot(dx, dy) > 6) dragMoved = true;
@@ -790,10 +1076,40 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
           cameraOrbitRef.current.pitch = THREE.MathUtils.clamp(dragStartPitch + dy * 0.0045, 0.12, 0.96);
         }
       };
+      const onPointerCancel = (e: PointerEvent) => {
+        activePointers.delete(e.pointerId);
+        if (activePointers.size < 2) {
+          isPinching = false;
+          lastPinchDist = 0;
+        }
+        if (e.pointerId === dragPointerId) {
+          isDragging = false;
+          dragPointerId = null;
+        }
+        if (activePointers.size === 0) {
+          wasPinching = false;
+        }
+      };
       const onPointerUp = (e: PointerEvent) => {
-        if (!isDragging) return;
+        activePointers.delete(e.pointerId);
+        if (activePointers.size >= 2) {
+          lastPinchDist = getPinchDistance();
+          return;
+        }
+        if (isPinching || wasPinching) {
+          isPinching = false;
+          lastPinchDist = 0;
+          isDragging = false;
+          dragPointerId = null;
+          if (activePointers.size === 0) {
+            wasPinching = false;
+          }
+          return;
+        }
+        if (!isDragging || e.pointerId !== dragPointerId) return;
         const wasClick = !dragMoved;
         isDragging = false;
+        dragPointerId = null;
         if (!wasClick || activeRoomRef.current) return;
 
         const rect = renderer.domElement.getBoundingClientRect();
@@ -856,19 +1172,30 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
         if (activeRoomRef.current) return;
         cameraOrbitRef.current.zoom = THREE.MathUtils.clamp(
           cameraOrbitRef.current.zoom + e.deltaY * 0.0009,
-          0.55,
-          2.2,
+          0.45,
+          2.5,
         );
+      };
+
+      const onTouchBlurReset = () => {
+        keys.clear();
+        activePointers.clear();
+        isDragging = false;
+        dragPointerId = null;
+        isPinching = false;
+        wasPinching = false;
+        lastPinchDist = 0;
       };
 
       window.addEventListener('keydown', onKeyDown);
       window.addEventListener('keyup', onKeyUp);
       window.addEventListener('focusin', onFocusIn);
       window.addEventListener('focusout', onFocusOut);
-      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('blur', onTouchBlurReset);
       renderer.domElement.addEventListener('pointerdown', onPointerDown);
       window.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
       renderer.domElement.addEventListener('wheel', onWheel, {passive: true});
 
       // Handle WebGL context loss gracefully
@@ -898,6 +1225,16 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
       let lastNearBoard: 'mading' | 'leaderboard' | null = null;
       let syncCounter = 0;
 
+      let liveEmitAccum = 0;
+      let lastLiveX = playerStateRef.current.x;
+      let lastLiveZ = playerStateRef.current.z;
+      let lastLiveYaw = playerStateRef.current.yaw;
+      let lastLiveMoving = false;
+      let lastFsX = playerStateRef.current.x;
+      let lastFsZ = playerStateRef.current.z;
+      let lastFsDir: Direction = yawToDirection(playerStateRef.current.yaw);
+      let lastFsMoving = false;
+
       const syncUsers = () => {
         const selfUid = currentUidRef.current;
         const now = Date.now();
@@ -908,8 +1245,13 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
           }
         }
 
-        // Build unified online list driven by central /users DB (`isOnline` + `lastSeenAt`)
-        // matching ChatDrawer so an online Atmin/user never disappears if /presence lags or is deleted!
+        // Expire old SSE leave suppressions quickly so Firestore remains authoritative across instances
+        for (const [leftUid, leftAt] of recentlyLeftAtRef.current.entries()) {
+          if (now - leftAt > 4_000) {
+            recentlyLeftAtRef.current.delete(leftUid);
+          }
+        }
+
         type OnlineTarget = {
           uid: string;
           displayName: string;
@@ -917,25 +1259,61 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
           gender: UserGender;
           x: number;
           z: number;
+          yaw: number;
           moving: boolean;
         };
         const onlineTargets: OnlineTarget[] = [];
         const activeOnline = new Set<string>();
         let fallbackSpotIdx = 0;
 
+        // 1. Live SSE stream acts as primary low-latency lane while actively receiving updates (< 1.5s old)
+        for (const live of liveRemoteMapRef.current.values()) {
+          if (!live.uid || live.uid === selfUid) continue;
+          if (now - live.receivedAtMs > 25_000) {
+            liveRemoteMapRef.current.delete(live.uid);
+            continue;
+          }
+          const fsDoc = presenceByUid.get(live.uid);
+          const sseIsLive = now - live.receivedAtMs <= 1_500;
+          const fsIsNewer =
+            fsDoc &&
+            fsDoc.updatedAtMs > 0 &&
+            live.updatedAt > 0 &&
+            fsDoc.updatedAtMs > live.updatedAt + 400;
+          if ((!sseIsLive || fsIsNewer) && fsDoc) {
+            // Seamlessly hand off to shared Firestore /presence when SSE is idle or older than server timestamp
+            continue;
+          }
+          activeOnline.add(live.uid);
+          seenOnlineUidsRef.current.add(live.uid);
+          onlineTargets.push({
+            uid: live.uid,
+            displayName: live.displayName,
+            role: live.role,
+            gender: live.gender,
+            x: live.x,
+            z: live.z,
+            yaw: live.yaw,
+            moving: live.moving,
+          });
+        }
+
+        // 2. Fallback / cross-instance roster from Firestore /users & /presence
         for (const m of registeredUsersRef.current) {
-          if (!m.uid || m.uid === selfUid) continue;
+          if (!m.uid || m.uid === selfUid || activeOnline.has(m.uid)) continue;
+          const leftAt = recentlyLeftAtRef.current.get(m.uid);
+          if (leftAt && now - leftAt <= 4_000) continue;
           if (!isUserDocOnline(m, now)) continue;
           activeOnline.add(m.uid);
+          seenOnlineUidsRef.current.add(m.uid);
           const p = presenceByUid.get(m.uid);
           let posX: number;
           let posZ: number;
-          if (p) {
+          if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
             const worldPos = toWorld3D(p.x, p.y);
-            posX = worldPos.x;
-            posZ = worldPos.z;
+            posX = Number.isFinite(worldPos.x) ? worldPos.x : 0;
+            posZ = Number.isFinite(worldPos.z) ? worldPos.z : 0;
           } else if (m.role === 'atmin') {
-            // Keep online Atmin visibly greeting the village on the Rumah Panggung front veranda
             posX = 2.35;
             posZ = -10.35;
           } else {
@@ -957,15 +1335,21 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
             gender,
             x: posX,
             z: posZ,
+            yaw: directionToYaw(p?.dir || 'down'),
             moving: Boolean(p?.moving),
           });
         }
 
-        // Also include fresh /presence entries whose /users doc hasn't arrived yet
+        // 3. Fresh Firestore /presence entries whose /users doc hasn't arrived yet
         for (const p of presenceByUid.values()) {
           if (activeOnline.has(p.uid)) continue;
-          activeOnline.add(p.uid);
+          const leftAt = recentlyLeftAtRef.current.get(p.uid);
+          if (leftAt && now - leftAt <= 4_000) continue;
+          if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
           const worldPos = toWorld3D(p.x, p.y);
+          if (!Number.isFinite(worldPos.x) || !Number.isFinite(worldPos.z)) continue;
+          activeOnline.add(p.uid);
+          seenOnlineUidsRef.current.add(p.uid);
           const gender: UserGender =
             p.gender === 'female' ? 'female' : p.gender === 'male' ? 'male' : pickFallbackGender(p.uid);
           onlineTargets.push({
@@ -975,6 +1359,7 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
             gender,
             x: worldPos.x,
             z: worldPos.z,
+            yaw: directionToYaw(p.dir),
             moving: Boolean(p.moving),
           });
         }
@@ -998,6 +1383,7 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
             });
             const y0 = groundHeightAt(u.x, u.z);
             rig.root.position.set(u.x, y0, u.z);
+            rig.root.rotation.y = u.yaw;
             scene.add(rig.root);
             remoteRigs.set(u.uid, {
               sig,
@@ -1006,19 +1392,50 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
               z: u.z,
               targetX: u.x,
               targetZ: u.z,
-              yaw: 0,
+              vx: 0,
+              vz: 0,
+              yaw: u.yaw,
+              targetYaw: u.yaw,
               walkPhase: 0,
               moving: u.moving,
+              remoteMoving: u.moving,
+              lastPacketMs: now,
               lastSeenMs: now,
             });
           } else {
-            existing.targetX = u.x;
-            existing.targetZ = u.z;
-            existing.moving = u.moving;
+            const dx = u.x - existing.targetX;
+            const dz = u.z - existing.targetZ;
+            const dist = Math.hypot(dx, dz);
+            const dtPkt = Math.max(0.05, Math.min(1.0, (now - existing.lastPacketMs) / 1000));
+            if (dist > 0.025) {
+              if (dist <= 6.5) {
+                const rawVx = dx / dtPkt;
+                const rawVz = dz / dtPkt;
+                const spd = Math.hypot(rawVx, rawVz);
+                const cap = spd > 6.5 ? 6.5 / spd : 1;
+                existing.vx = rawVx * cap;
+                existing.vz = rawVz * cap;
+                existing.targetYaw = Math.atan2(dx, dz);
+              } else {
+                existing.vx = 0;
+                existing.vz = 0;
+                existing.targetYaw = u.yaw;
+              }
+              existing.targetX = u.x;
+              existing.targetZ = u.z;
+              existing.lastPacketMs = now;
+            } else {
+              if (!u.moving) {
+                existing.vx = 0;
+                existing.vz = 0;
+              }
+              existing.targetYaw = u.yaw;
+            }
+            existing.remoteMoving = u.moving;
             existing.lastSeenMs = now;
           }
         }
-        // Clean up remote rigs for users who are no longer online
+        // Automatically dispose & remove avatars immediately when users go offline or close browser
         for (const [uid, entry] of remoteRigs.entries()) {
           if (!activeOnline.has(uid)) {
             disposeBugisCharacter(entry.rig);
@@ -1026,9 +1443,9 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
           }
         }
 
-        // Render offline registered community members peacefully around the village (capped at 10)
+        // Keep peaceful offline village members, but NEVER resurrect a user who just went offline from live mode
         const offlineMembers = registeredUsersRef.current
-          .filter((m) => m.uid && m.uid !== selfUid && !activeOnline.has(m.uid))
+          .filter((m) => m.uid && m.uid !== selfUid && !activeOnline.has(m.uid) && !seenOnlineUidsRef.current.has(m.uid))
           .slice(0, MEMBER_SPOTS.length);
         const keepMembers = new Set<string>();
         offlineMembers.forEach((m, idx) => {
@@ -1231,10 +1648,7 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
           ps.y = groundHeightAt(ps.x, ps.z);
 
           const targetYaw = Math.atan2(moveX, moveZ);
-          let diff = targetYaw - ps.yaw;
-          while (diff > Math.PI) diff -= Math.PI * 2;
-          while (diff < -Math.PI) diff += Math.PI * 2;
-          ps.yaw += diff * Math.min(1, dt * 14);
+          ps.yaw += wrapAngleDiff(targetYaw, ps.yaw) * Math.min(1, dt * 14);
           ps.walkPhase += dt * 12.5;
 
           stepSoundAccum += dt;
@@ -1259,17 +1673,51 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
           destMarker.scale.set(pulse, pulse, 1);
         }
 
-        // Emit legacy 2D presence coordinates smoothly so Firestore presence remains cross-compatible
+        // 1. Live SSE real-time movement delta (~75ms throttle while moving + immediate stop pose)
+        liveEmitAccum += dt;
+        const curDir = yawToDirection(ps.yaw);
+        const liveMoved = Math.hypot(ps.x - lastLiveX, ps.z - lastLiveZ) > 0.04;
+        const liveTurned = Math.abs(wrapAngleDiff(ps.yaw, lastLiveYaw)) > 0.08;
+        const livePoseChanged = isMoving !== lastLiveMoving;
+        const liveJustStopped = lastLiveMoving && !isMoving;
+        if (
+          Number.isFinite(ps.x) &&
+          Number.isFinite(ps.z) &&
+          (liveJustStopped || ((liveMoved || liveTurned || livePoseChanged) && liveEmitAccum >= 0.075))
+        ) {
+          liveEmitAccum = 0;
+          lastLiveX = ps.x;
+          lastLiveZ = ps.z;
+          lastLiveYaw = ps.yaw;
+          lastLiveMoving = isMoving;
+          liveEmitMoveRef.current?.(liveJustStopped);
+        }
+
+        // 2. Shared cross-device Firestore /presence sync (~380ms while moving + immediate start/stop!)
         presenceEmitAccum += dt;
-        if (presenceEmitAccum >= 0.45 || (!isMoving && presenceEmitAccum >= 0.25)) {
+        const fsMoved = Math.hypot(ps.x - lastFsX, ps.z - lastFsZ) > 0.08;
+        const fsJustStarted = !lastFsMoving && isMoving;
+        const fsJustStopped = lastFsMoving && !isMoving;
+        const fsDirChanged = curDir !== lastFsDir && isMoving;
+        if (
+          Number.isFinite(ps.x) &&
+          Number.isFinite(ps.z) &&
+          (fsJustStarted || fsJustStopped || ((fsMoved || fsDirChanged) && presenceEmitAccum >= 0.38))
+        ) {
           presenceEmitAccum = 0;
+          lastFsX = ps.x;
+          lastFsZ = ps.z;
+          lastFsMoving = isMoving;
+          lastFsDir = curDir;
           const l2 = toLegacy2D(ps.x, ps.z);
-          onPlayerMoveRef.current?.({
-            x: l2.x,
-            y: l2.y,
-            dir: yawToDirection(ps.yaw),
-            moving: isMoving,
-          });
+          if (Number.isFinite(l2.x) && Number.isFinite(l2.y)) {
+            onPlayerMoveRef.current?.({
+              x: l2.x,
+              y: l2.y,
+              dir: curDir,
+              moving: isMoving,
+            });
+          }
         }
 
         // === NPC PATROL & PROXIMITY DETECTION ===
@@ -1324,10 +1772,7 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
                 actor.y = groundHeightAt(actor.x, actor.z);
               }
               const targetYaw = Math.atan2(dx, dz);
-              let diff = targetYaw - actor.yaw;
-              while (diff > Math.PI) diff -= Math.PI * 2;
-              while (diff < -Math.PI) diff += Math.PI * 2;
-              actor.yaw += diff * Math.min(1, dt * 8.5);
+              actor.yaw += wrapAngleDiff(targetYaw, actor.yaw) * Math.min(1, dt * 8.5);
               actor.moving = true;
               actor.walkPhase += dt * 7.8 * npcSpeedMult;
             }
@@ -1397,27 +1842,57 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
           onNearBoardChangeRef.current?.(nearBoard);
         }
 
-        // Periodically sync remote online users & member NPCs
+        // Sync remote avatars immediately when SSE / Firestore updates arrive (+ 1s safety pass)
         syncCounter += dt;
-        if (syncCounter > 0.35) {
+        if (usersDirtyRef.current || syncCounter > 1.0) {
+          usersDirtyRef.current = false;
           syncCounter = 0;
           syncUsers();
         }
 
-        // Smoothly interpolate remote online players
+        // Smooth frame-rate-independent lerp + dead-reckoning for remote online avatars
+        const nowMs = Date.now();
+        const posLerp = 1 - Math.exp(-10 * dt);
+        const yawLerp = 1 - Math.exp(-12 * dt);
         for (const r of remoteRigs.values()) {
-          const dx = r.targetX - r.x;
-          const dz = r.targetZ - r.z;
-          const d = Math.hypot(dx, dz);
-          if (d > 0.08) {
-            r.x = THREE.MathUtils.damp(r.x, r.targetX, 6, dt);
-            r.z = THREE.MathUtils.damp(r.z, r.targetZ, 6, dt);
-            r.yaw = Math.atan2(dx, dz);
-            r.moving = true;
-            r.walkPhase += dt * 10;
-          } else {
-            r.moving = false;
+          if (!Number.isFinite(r.targetX) || !Number.isFinite(r.targetZ)) continue;
+          if (!Number.isFinite(r.x) || !Number.isFinite(r.z)) {
+            r.x = r.targetX;
+            r.z = r.targetZ;
           }
+          // Gently extrapolate position along last velocity during sparse packets while moving
+          let goalX = r.targetX;
+          let goalZ = r.targetZ;
+          if (r.remoteMoving && (Math.abs(r.vx) > 0.05 || Math.abs(r.vz) > 0.05)) {
+            const leadSec = Math.min(0.28, Math.max(0, (nowMs - r.lastPacketMs) / 1000));
+            const predX = r.targetX + r.vx * leadSec;
+            const predZ = r.targetZ + r.vz * leadSec;
+            if (isWorldWalkable(predX, predZ, groundHeightAt(r.targetX, r.targetZ), 0.3)) {
+              goalX = predX;
+              goalZ = predZ;
+            }
+          }
+          const dx = goalX - r.x;
+          const dz = goalZ - r.z;
+          const d = Math.hypot(dx, dz);
+          if (d > 6.5) {
+            r.x = r.targetX;
+            r.z = r.targetZ;
+            r.yaw = Number.isFinite(r.targetYaw) ? r.targetYaw : 0;
+            r.moving = r.remoteMoving;
+          } else if (d > 0.025) {
+            r.x = THREE.MathUtils.lerp(r.x, goalX, posLerp);
+            r.z = THREE.MathUtils.lerp(r.z, goalZ, posLerp);
+            r.targetYaw = Math.atan2(dx, dz);
+            r.moving = true;
+            r.walkPhase += dt * (8.5 + Math.min(5.0, d * 2.8));
+          } else {
+            r.x = goalX;
+            r.z = goalZ;
+            r.moving = r.remoteMoving;
+            if (r.moving) r.walkPhase += dt * 9.5;
+          }
+          r.yaw += wrapAngleDiff(r.targetYaw, r.yaw) * yawLerp;
           r.rig.root.position.set(r.x, groundHeightAt(r.x, r.z), r.z);
           r.rig.root.rotation.y = r.yaw;
           updateBugisCharacterAnim(r.rig, dt, r.moving, elapsed, {
@@ -1442,10 +1917,7 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
         if (!isDragging && isMoving && ps.destX !== null && ps.destZ !== null) {
           // Gently swing behind the character during click-to-walk navigation
           const behindYaw = ps.yaw + Math.PI;
-          let yawDiff = behindYaw - cameraOrbitRef.current.yaw;
-          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
-          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-          cameraOrbitRef.current.yaw += yawDiff * Math.min(1, dt * 1.35);
+          cameraOrbitRef.current.yaw += wrapAngleDiff(behindYaw, cameraOrbitRef.current.yaw) * Math.min(1, dt * 1.35);
         }
         const dist = 6.8 * cameraOrbitRef.current.zoom;
         const pitch = cameraOrbitRef.current.pitch;
@@ -1498,10 +1970,11 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
         window.removeEventListener('keyup', onKeyUp);
         window.removeEventListener('focusin', onFocusIn);
         window.removeEventListener('focusout', onFocusOut);
-        window.removeEventListener('blur', onWindowBlur);
+        window.removeEventListener('blur', onTouchBlurReset);
         renderer.domElement.removeEventListener('pointerdown', onPointerDown);
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
         renderer.domElement.removeEventListener('wheel', onWheel);
         renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
         renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
@@ -1552,7 +2025,7 @@ export const StationCanvas: React.FC<StationCanvasProps> = ({
       className="relative h-full w-full overflow-hidden select-none"
       style={{backgroundColor: '#040406'}}
     >
-      <div ref={mountRef} className="h-full w-full cursor-pointer" />
+      <div ref={mountRef} className="h-full w-full cursor-pointer touch-none" />
       {/* Subtle CRT glass tube rim darkening harmonizing with the shader's barrel curve & bezel */}
       <div
         className="pointer-events-none absolute inset-0"

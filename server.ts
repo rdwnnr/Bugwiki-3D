@@ -451,6 +451,263 @@ try {
 const SAFE_UID_RE = /^[a-zA-Z0-9_\-]{1,128}$/;
 const SAFE_JWT_RE = /^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+$/;
 
+// === Realtime 3D Multi-User Movement Relay (SSE + throttled HTTP deltas) ===
+// Keeps 50-100ms (x, z, yaw, pose) sync silky smooth without exhausting Firestore write quotas.
+type SafeRole = 'user' | 'admin' | 'atmin';
+type SafeDir = 'up' | 'down' | 'left' | 'right';
+type SafeGender = 'male' | 'female';
+
+interface LivePlayerRecord {
+  uid: string;
+  sid: string;
+  displayName: string;
+  role: SafeRole;
+  gender: SafeGender;
+  suitColor: string;
+  x: number;
+  z: number;
+  yaw: number;
+  dir: SafeDir;
+  moving: boolean;
+  seq: number;
+  updatedAt: number;
+}
+
+interface SseClient {
+  id: string;
+  uid: string;
+  sid: string;
+  res: Response;
+}
+
+const SAFE_HEX_RE = /^#[0-9a-fA-F]{6}$/;
+const SAFE_SID_RE = /^[a-zA-Z0-9_\-]{1,64}$/;
+const MAX_LIVE_PLAYERS = 200;
+const LIVE_STALE_MS = 35_000;
+const LEAVE_GRACE_MS = 1_200;
+const MIN_MOVE_INTERVAL_MS = 35;
+
+const livePlayers = new Map<string, LivePlayerRecord>();
+const sseClients = new Map<string, SseClient>();
+const leaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let sseSeq = 0;
+
+function sanitizeLivePublic(rec: LivePlayerRecord) {
+  return {
+    uid: rec.uid,
+    displayName: rec.displayName,
+    role: rec.role,
+    gender: rec.gender,
+    suitColor: rec.suitColor,
+    x: rec.x,
+    z: rec.z,
+    yaw: rec.yaw,
+    dir: rec.dir,
+    moving: rec.moving,
+    seq: rec.seq,
+    updatedAt: rec.updatedAt,
+  };
+}
+
+function broadcastWorldEvent(event: string, data: unknown, excludeUid?: string) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const [id, client] of sseClients.entries()) {
+    if (excludeUid && client.uid === excludeUid) continue;
+    try {
+      client.res.write(payload);
+    } catch {
+      sseClients.delete(id);
+    }
+  }
+}
+
+function cancelLeaveTimer(uid: string) {
+  const t = leaveTimers.get(uid);
+  if (t) {
+    clearTimeout(t);
+    leaveTimers.delete(uid);
+  }
+}
+
+function removeLivePlayer(uid: string) {
+  cancelLeaveTimer(uid);
+  if (livePlayers.delete(uid)) {
+    broadcastWorldEvent('leave', {uid});
+  }
+}
+
+function hasActiveSseForUid(uid: string): boolean {
+  for (const c of sseClients.values()) {
+    if (c.uid === uid) return true;
+  }
+  return false;
+}
+
+const livePruneTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [uid, rec] of livePlayers.entries()) {
+    if (now - rec.updatedAt > LIVE_STALE_MS && !hasActiveSseForUid(uid)) {
+      removeLivePlayer(uid);
+    }
+  }
+  for (const [id, client] of sseClients.entries()) {
+    try {
+      client.res.write(': ping\n\n');
+    } catch {
+      sseClients.delete(id);
+    }
+  }
+}, 8_000);
+livePruneTimer.unref?.();
+
+app.get('/api/world/stream', (req: Request, res: Response) => {
+  const rawUid = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
+  const rawSid = typeof req.query.sid === 'string' ? req.query.sid.trim() : '';
+  const uid = SAFE_UID_RE.test(rawUid) ? rawUid : '';
+  const sid = SAFE_SID_RE.test(rawSid) ? rawSid : '';
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const clientId = `c_${++sseSeq}_${Date.now()}`;
+  sseClients.set(clientId, {id: clientId, uid, sid, res});
+
+  if (uid) {
+    cancelLeaveTimer(uid);
+  }
+
+  // Initial snapshot of all currently online players
+  const now = Date.now();
+  const snapshot: Array<ReturnType<typeof sanitizeLivePublic>> = [];
+  for (const rec of livePlayers.values()) {
+    if (now - rec.updatedAt <= LIVE_STALE_MS || hasActiveSseForUid(rec.uid)) {
+      snapshot.push(sanitizeLivePublic(rec));
+    }
+  }
+  res.write(`event: snapshot\ndata: ${JSON.stringify({players: snapshot})}\n\n`);
+
+  req.on('close', () => {
+    sseClients.delete(clientId);
+    if (uid && !hasActiveSseForUid(uid)) {
+      cancelLeaveTimer(uid);
+      leaveTimers.set(
+        uid,
+        setTimeout(() => {
+          leaveTimers.delete(uid);
+          if (!hasActiveSseForUid(uid)) {
+            removeLivePlayer(uid);
+          }
+        }, LEAVE_GRACE_MS),
+      );
+    }
+  });
+});
+
+app.post('/api/world/move', (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const uid = typeof body.uid === 'string' ? body.uid.trim() : '';
+  const sid = typeof body.sid === 'string' ? body.sid.trim() : '';
+  if (!SAFE_UID_RE.test(uid)) {
+    res.status(400).json({ok: false});
+    return;
+  }
+
+  const now = Date.now();
+  const prev = livePlayers.get(uid);
+  const nextMoving = Boolean(body.moving);
+  const rawSeq = Number(body.seq);
+  const seq = Number.isFinite(rawSeq) && rawSeq >= 0 ? Math.floor(rawSeq) : 0;
+  const poseFlip = prev ? prev.moving !== nextMoving : true;
+
+  // Drop out-of-order packets from the same session so delayed requests never roll avatars backwards
+  if (prev && sid && prev.sid === sid && seq > 0 && prev.seq > 0 && seq <= prev.seq) {
+    res.status(204).end();
+    return;
+  }
+
+  if (!prev && livePlayers.size >= MAX_LIVE_PLAYERS) {
+    res.status(429).json({ok: false});
+    return;
+  }
+  if (prev && !poseFlip && now - prev.updatedAt < MIN_MOVE_INTERVAL_MS) {
+    res.status(204).end();
+    return;
+  }
+
+  const rawX = Number(body.x);
+  const rawZ = Number(body.z);
+  const rawYaw = Number(body.yaw);
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawZ)) {
+    res.status(400).json({ok: false});
+    return;
+  }
+
+  const x = Math.max(-40, Math.min(40, Math.round(rawX * 100) / 100));
+  const z = Math.max(-40, Math.min(40, Math.round(rawZ * 100) / 100));
+  const yaw = Number.isFinite(rawYaw) ? Math.round(rawYaw * 1000) / 1000 : prev?.yaw ?? 0;
+  const dir: SafeDir =
+    body.dir === 'up' || body.dir === 'down' || body.dir === 'left' || body.dir === 'right'
+      ? body.dir
+      : prev?.dir ?? 'down';
+  const role: SafeRole =
+    body.role === 'atmin' || body.role === 'admin' || body.role === 'user'
+      ? body.role
+      : prev?.role ?? 'user';
+  const gender: SafeGender =
+    body.gender === 'female' || body.gender === 'male' ? body.gender : prev?.gender ?? 'male';
+  const displayName =
+    typeof body.displayName === 'string' && body.displayName.trim()
+      ? body.displayName.trim().slice(0, 60)
+      : prev?.displayName ?? 'Kontributor';
+  const suitColor =
+    typeof body.suitColor === 'string' && SAFE_HEX_RE.test(body.suitColor)
+      ? body.suitColor
+      : prev?.suitColor ?? '#0284c7';
+
+  const record: LivePlayerRecord = {
+    uid,
+    sid: SAFE_SID_RE.test(sid) ? sid : prev?.sid ?? '',
+    displayName,
+    role,
+    gender,
+    suitColor,
+    x,
+    z,
+    yaw,
+    dir,
+    moving: nextMoving,
+    seq: seq > 0 ? seq : (prev?.seq ?? 0) + 1,
+    updatedAt: now,
+  };
+
+  cancelLeaveTimer(uid);
+  livePlayers.set(uid, record);
+  broadcastWorldEvent('move', sanitizeLivePublic(record), uid);
+  res.status(204).end();
+});
+
+app.post('/api/world/leave', (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const uid = typeof body.uid === 'string' ? body.uid.trim() : '';
+  const sid = typeof body.sid === 'string' ? body.sid.trim() : '';
+  if (!SAFE_UID_RE.test(uid)) {
+    res.status(400).json({ok: false});
+    return;
+  }
+  const existing = livePlayers.get(uid);
+  // Require matching session id when one was recorded so other users can't spoof-kick
+  if (existing && existing.sid && sid && existing.sid !== sid) {
+    res.status(403).json({ok: false});
+    return;
+  }
+  removeLivePlayer(uid);
+  res.status(204).end();
+});
+
 app.post('/api/presence/offline', async (req: Request, res: Response) => {
   if (!firebaseProjectId) {
     res.status(503).json({ok: false, error: 'Konfigurasi database belum tersedia.'});
@@ -519,6 +776,7 @@ app.post('/api/presence/offline', async (req: Request, res: Response) => {
     const delOk = delRes.status === 'fulfilled' && (delRes.value.ok || delRes.value.status === 404);
     const userOk = userRes.status === 'fulfilled' && userRes.value.ok;
     if (delOk || userOk) {
+      removeLivePlayer(uid);
       res.status(200).json({ok: true, presenceDeleted: delOk, userMarkedOffline: userOk});
       return;
     }

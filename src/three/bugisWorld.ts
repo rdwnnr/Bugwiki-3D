@@ -6,6 +6,7 @@ import {
   createBillboardLightGlowTexture,
   createBillboardParticleCardTexture,
   createContactShadowTexture,
+  createDistantMistyForestTexture,
   createGrassTexture,
   createLeaderboardBoardTexture,
   createLeafClusterTexture,
@@ -178,8 +179,8 @@ export function toLegacy2D(wx: number, wz: number): {x: number; y: number} {
   const tx = (wx - PLAY_MIN_X) / (PLAY_MAX_X - PLAY_MIN_X);
   const tz = (wz - PLAY_MIN_Z) / (PLAY_MAX_Z - PLAY_MIN_Z);
   return {
-    x: Math.round(24 + Math.max(0, Math.min(1, tx)) * (456 - 24)),
-    y: Math.round(36 + Math.max(0, Math.min(1, tz)) * (256 - 36)),
+    x: Math.round((24 + Math.max(0, Math.min(1, tx)) * (456 - 24)) * 100) / 100,
+    y: Math.round((36 + Math.max(0, Math.min(1, tz)) * (256 - 36)) * 100) / 100,
   };
 }
 
@@ -1077,23 +1078,24 @@ export function buildBugisWorld(opts: {
   group.add(dirtOverlay);
   walkSurfaces.push(dirtOverlay);
 
-  // Moody Bryce 3D afternoon coastal hills & misty purple-rose distant bay islands
-  const hillInnerMat = trackMat(makePhong({color: '#345e3d', shininess: 32, specular: '#c4ab7e', flatShading: true}));
-  const hillMidMat = trackMat(makePhong({color: '#4e5970', shininess: 26, specular: '#cca394', flatShading: true}));
-  const hillFarMat = trackMat(makePhong({color: '#8f778f', shininess: 18, specular: '#f2c49e', flatShading: true}));
-  const hillGeo = trackGeo(new THREE.SphereGeometry(13, 12, 8));
-  const hillPositions: Array<{x: number; z: number; sx: number; sy: number; sz: number; m: THREE.Material}> = [
-    {x: -42, z: -28, sx: 1.75, sy: 0.88, sz: 1.15, m: hillInnerMat},
-    {x: 44, z: -26, sx: 1.75, sy: 0.92, sz: 1.15, m: hillInnerMat},
-    {x: -46, z: -2, sx: 1.5, sy: 0.78, sz: 2.1, m: hillInnerMat},
-    {x: 46, z: -1, sx: 1.55, sy: 0.8, sz: 2.1, m: hillInnerMat},
-    {x: -40, z: 28, sx: 1.65, sy: 0.66, sz: 1.35, m: hillMidMat},
-    {x: 40, z: 28, sx: 1.65, sy: 0.68, sz: 1.35, m: hillMidMat},
-    {x: 0, z: 42, sx: 2.6, sy: 0.56, sz: 1.2, m: hillMidMat},
-    // Distant atmospheric sunset islands framing the Pinisi horizon
-    {x: -36, z: -72, sx: 2.5, sy: 1.18, sz: 1.1, m: hillFarMat},
-    {x: 46, z: -76, sx: 2.8, sy: 1.35, sz: 1.2, m: hillFarMat},
-    {x: 4, z: -90, sx: 2.9, sy: 0.92, sz: 1.0, m: hillFarMat},
+  // Lush green coastal Sulawesi hills & vegetated bay islands with 2D alpha-cutout trees
+  const hillGrassTex = trackTex(createGrassTexture(4, 3));
+  const hillInnerMat = trackMat(makePhong({map: hillGrassTex, color: '#4f8545', shininess: 2, specular: '#769e68'}));
+  const hillMidMat = trackMat(makePhong({map: hillGrassTex, color: '#3f7242', shininess: 2, specular: '#648d60'}));
+  const hillFarMat = trackMat(makePhong({map: hillGrassTex, color: '#467a58', shininess: 2, specular: '#6e9e79'}));
+  const hillGeo = trackGeo(new THREE.SphereGeometry(13, 14, 10));
+  const hillPositions: Array<{x: number; z: number; sx: number; sy: number; sz: number; m: THREE.Material; trees: number; far?: boolean}> = [
+    {x: -42, z: -28, sx: 1.75, sy: 0.88, sz: 1.15, m: hillInnerMat, trees: 13},
+    {x: 44, z: -26, sx: 1.75, sy: 0.92, sz: 1.15, m: hillInnerMat, trees: 13},
+    {x: -46, z: -2, sx: 1.5, sy: 0.78, sz: 2.1, m: hillInnerMat, trees: 16},
+    {x: 46, z: -1, sx: 1.55, sy: 0.8, sz: 2.1, m: hillInnerMat, trees: 16},
+    {x: -40, z: 28, sx: 1.65, sy: 0.66, sz: 1.35, m: hillMidMat, trees: 14},
+    {x: 40, z: 28, sx: 1.65, sy: 0.68, sz: 1.35, m: hillMidMat, trees: 14},
+    {x: 0, z: 42, sx: 2.6, sy: 0.56, sz: 1.2, m: hillMidMat, trees: 18},
+    // Distant green bay islands framing the Pinisi horizon
+    {x: -36, z: -72, sx: 2.5, sy: 1.18, sz: 1.1, m: hillFarMat, trees: 10, far: true},
+    {x: 46, z: -76, sx: 2.8, sy: 1.35, sz: 1.2, m: hillFarMat, trees: 11, far: true},
+    {x: 4, z: -90, sx: 2.9, sy: 0.92, sz: 1.0, m: hillFarMat, trees: 10, far: true},
   ];
   for (const h of hillPositions) {
     const mesh = new THREE.Mesh(hillGeo, h.m);
@@ -1101,6 +1103,106 @@ export function buildBugisWorld(opts: {
     mesh.scale.set(h.sx, h.sy, h.sz);
     group.add(mesh);
   }
+
+  // Scatter grounded 2D real-photo alpha-cutout trees (banyan canopies + lontar palms) across every hill
+  const hillRand = seededRand(6042);
+  const hillTreeCardGeo = trackGeo(new THREE.PlaneGeometry(1, 1));
+  hillTreeCardGeo.translate(0, 0.42, 0);
+  const hillBanyanMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: photoBanyanTex,
+      color: '#ffffff',
+      alphaTest: 0.45,
+      side: THREE.DoubleSide,
+      fog: true,
+    }),
+  );
+  const hillLontarMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: photoLontarLeafTex,
+      color: '#ffffff',
+      alphaTest: 0.45,
+      side: THREE.DoubleSide,
+      fog: true,
+    }),
+  );
+  const hillBanyanTransforms: Array<{x: number; y: number; z: number; sx: number; sy: number; rot: number; tint: string}> = [];
+  const hillLontarTransforms: Array<{x: number; y: number; z: number; sx: number; sy: number; rot: number; tint: string}> = [];
+  const hillTreeTintsNear = ['#7ab870', '#8ec77f', '#67a368', '#a0d48a', '#5f9662'];
+  const hillTreeTintsFar = ['#6da678', '#7cb385', '#5d946c', '#88bd8e'];
+  for (const h of hillPositions) {
+    const rx = 13 * h.sx;
+    const ry = 13 * h.sy;
+    const rz = 13 * h.sz;
+    for (let i = 0; i < h.trees; i++) {
+      const ang = (i / h.trees) * Math.PI * 2 + (hillRand() - 0.5) * 0.55;
+      const distNorm = 0.14 + hillRand() * 0.68;
+      const lx = Math.cos(ang) * distNorm;
+      const lz = Math.sin(ang) * distNorm;
+      const ny = Math.sqrt(Math.max(0, 1 - lx * lx - lz * lz));
+      const tx = h.x + lx * rx;
+      const tz = h.z + lz * rz;
+      const ty = -3.5 + ry * ny;
+      if (ty < 0.35) continue;
+      const baseScale = (h.far ? 6.2 : 4.8) + hillRand() * (h.far ? 3.8 : 2.8);
+      const tints = h.far ? hillTreeTintsFar : hillTreeTintsNear;
+      const tint = tints[Math.floor(hillRand() * tints.length)];
+      if (hillRand() < 0.34) {
+        hillLontarTransforms.push({
+          x: tx,
+          y: ty - 0.35,
+          z: tz,
+          sx: baseScale * 0.9,
+          sy: baseScale * 1.15,
+          rot: hillRand() * Math.PI,
+          tint,
+        });
+      } else {
+        hillBanyanTransforms.push({
+          x: tx,
+          y: ty - 0.45,
+          z: tz,
+          sx: baseScale * 1.18,
+          sy: baseScale * 0.92,
+          rot: hillRand() * Math.PI,
+          tint,
+        });
+      }
+    }
+  }
+  const hillDummy = new THREE.Object3D();
+  const hillColor = new THREE.Color();
+  const addHillTreeInst = (
+    list: Array<{x: number; y: number; z: number; sx: number; sy: number; rot: number; tint: string}>,
+    mat: THREE.Material,
+  ) => {
+    if (list.length === 0) return;
+    const instA = new THREE.InstancedMesh(hillTreeCardGeo, mat, list.length);
+    const instB = new THREE.InstancedMesh(hillTreeCardGeo, mat, list.length);
+    list.forEach((t, idx) => {
+      hillColor.set(t.tint);
+      hillDummy.position.set(t.x, t.y, t.z);
+      hillDummy.rotation.set(0, t.rot, 0);
+      hillDummy.scale.set(t.sx, t.sy, 1);
+      hillDummy.updateMatrix();
+      instA.setMatrixAt(idx, hillDummy.matrix);
+      instA.setColorAt(idx, hillColor);
+
+      hillDummy.rotation.set(0, t.rot + Math.PI / 2, 0);
+      hillDummy.updateMatrix();
+      instB.setMatrixAt(idx, hillDummy.matrix);
+      instB.setColorAt(idx, hillColor);
+    });
+    instA.instanceMatrix.needsUpdate = true;
+    instB.instanceMatrix.needsUpdate = true;
+    if (instA.instanceColor) instA.instanceColor.needsUpdate = true;
+    if (instB.instanceColor) instB.instanceColor.needsUpdate = true;
+    instA.computeBoundingSphere();
+    instB.computeBoundingSphere();
+    group.add(instA, instB);
+  };
+  addHillTreeInst(hillBanyanTransforms, hillBanyanMat);
+  addHillTreeInst(hillLontarTransforms, hillLontarMat);
 
   // Rustic wooden split-rail fence hugging the outer meadow border
   const postGeo = trackGeo(new THREE.BoxGeometry(0.26, 1.08, 0.26));
@@ -1555,14 +1657,7 @@ export function buildBugisWorld(opts: {
   const treeGroup = new THREE.Group();
   treeGroup.position.set(TREE_TRUNK_X, 0, TREE_TRUNK_Z);
 
-  // Carved low circular sanctuary stone curb around the ancient roots
-  const curbGeo = trackGeo(new THREE.TorusGeometry(1.78, 0.16, 8, 18));
-  const curbMesh = new THREE.Mesh(curbGeo, stoneLightMat);
-  curbMesh.rotation.x = Math.PI / 2;
-  curbMesh.position.y = 0.12;
-  curbMesh.receiveShadow = recvShadow;
-
-  // Packed dark earth & fallen dry leaf-litter soil mound (no flat neon green!)
+  // Packed dark earth & fallen dry leaf-litter soil mound (no stone ring curb)
   const oldSoilTex = trackTex(createOldTreeSoilTexture());
   const oldSoilMat = trackMat(
     makePhong({
@@ -1595,12 +1690,12 @@ export function buildBugisWorld(opts: {
   }
 
   const soilMound = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(1.68, 1.82, 0.18, 18)),
+    trackGeo(new THREE.CylinderGeometry(1.42, 2.02, 0.14, 18)),
     oldSoilMat,
   );
-  soilMound.position.y = 0.08;
+  soilMound.position.y = 0.05;
   soilMound.receiveShadow = recvShadow;
-  treeGroup.add(curbMesh, soilMound);
+  treeGroup.add(soilMound);
 
   // Weathered pebbles nestled around the exposed root hollows
   const rootRockGeo = trackGeo(new THREE.DodecahedronGeometry(0.18, 0));
@@ -1762,37 +1857,6 @@ export function buildBugisWorld(opts: {
     p3.rotation.x = Math.PI / 2;
     cg.add(p1, p2, p3);
     canopyGroup.add(cg);
-  }
-
-  // Dense descending weathered aerial banyan roots (akar gantung beringin tua, some anchored to soil)
-  const aerialSpecs = [
-    {x: 3.45, z: 0.9, topY: 5.15, botY: 1.55, r: 0.052, sway: 0.14},
-    {x: 4.1, z: 1.15, topY: 5.0, botY: 0.04, r: 0.088, sway: -0.16},
-    {x: 3.05, z: 0.25, topY: 5.1, botY: 0.04, r: 0.068, sway: 0.1},
-    {x: -2.15, z: -0.4, topY: 5.12, botY: 0.04, r: 0.082, sway: -0.14},
-    {x: -1.62, z: -0.68, topY: 4.95, botY: 1.85, r: 0.045, sway: 0.12},
-    {x: 0.85, z: -2.05, topY: 5.18, botY: 0.04, r: 0.074, sway: 0.15},
-    {x: 1.38, z: -1.72, topY: 5.02, botY: 1.95, r: 0.044, sway: -0.1},
-    {x: -0.35, z: 2.1, topY: 5.06, botY: 0.04, r: 0.078, sway: 0.12},
-    {x: 0.28, z: 2.35, topY: 4.92, botY: 2.05, r: 0.042, sway: -0.11},
-    {x: 2.45, z: 1.75, topY: 5.05, botY: 1.45, r: 0.055, sway: 0.14},
-    {x: -1.25, z: 1.55, topY: 5.0, botY: 1.75, r: 0.048, sway: -0.13},
-    {x: 1.85, z: 0.65, topY: 5.08, botY: 0.04, r: 0.064, sway: 0.09},
-  ];
-  for (const ar of aerialSpecs) {
-    const midY = (ar.topY + ar.botY) * 0.5;
-    const ac = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(ar.x, ar.topY, ar.z),
-      new THREE.Vector3(ar.x + ar.sway, midY + 0.35, ar.z - ar.sway * 0.6),
-      new THREE.Vector3(ar.x - ar.sway * 0.65, midY - 0.55, ar.z + ar.sway * 0.7),
-      new THREE.Vector3(ar.x + ar.sway * 0.3, ar.botY, ar.z),
-    ]);
-    const am = new THREE.Mesh(
-      trackGeo(new THREE.TubeGeometry(ac, 9, ar.r, 6, false)),
-      ar.botY < 0.2 ? oldRootMat : oldRootDarkMat,
-    );
-    am.castShadow = castShadow;
-    treeGroup.add(am);
   }
 
   // Soft warm-aqua floating glass dew-lanterns hung tastefully beneath the stately crown
@@ -2965,44 +3029,46 @@ export function buildBugisWorld(opts: {
   if (midCrownHighInst.instanceColor) midCrownHighInst.instanceColor.needsUpdate = true;
   group.add(midTrunkInst, midCrownLowInst, midCrownHighInst);
 
-  // --- TIER 3: FAR HORIZON SULAWESI RIDGE (Misty low-poly broad canopies & distant tall Lontars) ---
-  const farTargetCount = 104;
-  const farCoords: Array<{x: number; z: number; s: number; rot: number; palm: boolean}> = [];
-  for (let attempt = 0; attempt < 1500 && farCoords.length < farTargetCount; attempt++) {
-    const ang = rand() * Math.PI * 2;
-    const rad = 36 + rand() * 28;
-    const fx = Math.cos(ang) * rad * 1.18;
-    const fz = Math.sin(ang) * rad;
-    if (isClearBayOrVillage(fx, fz)) continue;
-    if (fz < -28.0 && fx > -30 && fx < 38) continue;
-    farCoords.push({x: fx, z: fz, s: 1.15 + rand() * 0.85, rot: rand() * Math.PI * 2, palm: rand() < 0.35});
-  }
-  const farTrunkGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.4, 5.8, 4));
-  const farCrownGeo = trackGeo(new THREE.CylinderGeometry(1.5, 2.9, 2.2, 5));
-  const farLeafMat = trackMat(makePhong({color: '#ffffff', shininess: 0, flatShading: true}));
-  const farTrunkMat = trackMat(makePhong({color: '#5f5b56', shininess: 0, flatShading: true}));
-  const farTrunkInst = new THREE.InstancedMesh(farTrunkGeo, farTrunkMat, farCoords.length);
-  const farCrownInst = new THREE.InstancedMesh(farCrownGeo, farLeafMat, farCoords.length);
-  const farHues = ['#6a8782', '#789691', '#607d77', '#829e9a', '#6e8c85'];
-  farCoords.forEach((pt, i) => {
-    const hMul = pt.palm ? 1.45 : 0.88;
-    dummy.position.set(pt.x, 2.6 * pt.s * hMul, pt.z);
-    dummy.rotation.set(0, pt.rot, 0);
-    dummy.scale.set(pt.s * (pt.palm ? 0.65 : 1), pt.s * hMul, pt.s * (pt.palm ? 0.65 : 1));
-    dummy.updateMatrix();
-    farTrunkInst.setMatrixAt(i, dummy.matrix);
+  // --- TIER 3: MISTY 2D LOW-GRAIN DISTANT FOREST PANORAMA (framing village while keeping ocean bay open) ---
+  const farForestOuterTex = trackTex(createDistantMistyForestTexture('outer'));
+  const farForestInnerTex = trackTex(createDistantMistyForestTexture('inner'));
+  const farForestOuterMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: farForestOuterTex,
+      color: '#a8bfb9',
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      side: THREE.BackSide,
+      fog: true,
+    }),
+  );
+  const farForestInnerMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: farForestInnerTex,
+      color: '#7da196',
+      transparent: true,
+      opacity: 0.86,
+      depthWrite: false,
+      side: THREE.BackSide,
+      fog: true,
+    }),
+  );
+  // Open arc wraps West -> South -> East, leaving the North Makassar Strait ocean bay open for Pinisi
+  const farForestOuterMesh = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(62, 62, 22, 48, 1, true, 3.86, 4.8)),
+    farForestOuterMat,
+  );
+  farForestOuterMesh.position.set(0, 9.6, -1.5);
+  farForestOuterMesh.renderOrder = 2;
 
-    dummy.position.set(pt.x, (pt.palm ? 8.2 : 5.4) * pt.s, pt.z);
-    dummy.scale.set(pt.s * (pt.palm ? 0.95 : 1.25), pt.s * (pt.palm ? 0.48 : 0.95), pt.s * (pt.palm ? 0.95 : 1.25));
-    dummy.updateMatrix();
-    farCrownInst.setMatrixAt(i, dummy.matrix);
-    cTmp.set(farHues[i % farHues.length]);
-    farCrownInst.setColorAt(i, cTmp);
-  });
-  farTrunkInst.instanceMatrix.needsUpdate = true;
-  farCrownInst.instanceMatrix.needsUpdate = true;
-  if (farCrownInst.instanceColor) farCrownInst.instanceColor.needsUpdate = true;
-  group.add(farTrunkInst, farCrownInst);
+  const farForestInnerMesh = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(46, 46, 15, 44, 1, true, 3.8, 4.9)),
+    farForestInnerMat,
+  );
+  farForestInnerMesh.position.set(0, 6.2, -1.0);
+  farForestInnerMesh.renderOrder = 3;
+  group.add(farForestOuterMesh, farForestInnerMesh);
 
   // Subtle wild grass & coastal flower tufts along meadow edges
   const flowerCount = 46;
@@ -3249,6 +3315,10 @@ export function buildBugisWorld(opts: {
       sunWaterPath.visible = state.waterReflectOpacity > 0.02;
 
       bakedShadowMat.opacity = state.bakedShadowOpacity;
+
+      // Tint distant 2D misty forest panorama rings to dissolve seamlessly into horizon fog
+      farForestOuterMat.color.set('#5a786e').lerp(state.fogColor, 0.72);
+      farForestInnerMat.color.set('#3f6156').lerp(state.fogColor, 0.48);
 
       for (const vm of volMaterials) {
         vm.mat.uniforms.uColor.value.copy(state.volBeamColor);
